@@ -1,1 +1,3 @@
-ESP32/SECRETS.h
+SECRETS.h
+.DS_Store
+__pycache__/

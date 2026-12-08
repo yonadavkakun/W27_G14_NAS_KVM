@@ -1,0 +1,17 @@
+[Unit]
+Description=NAS screen stream for the KVM app (MJPEG on port 8090)
+After=network-online.target systemd-user-sessions.service
+Wants=network-online.target
+
+[Service]
+# kmsgrab reads the graphics card's scanout buffer: needs root (CAP_SYS_ADMIN)
+EnvironmentFile=-/etc/default/nas-screen
+ExecStart=/usr/bin/python3 /opt/nas-screen/screen_stream.py $NAS_SCREEN_OPTS
+Restart=always
+RestartSec=3
+Nice=5
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

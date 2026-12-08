@@ -1,0 +1,46 @@
+{
+  "rules": {
+    // uid of the first homeowner. Can be claimed once, by the first account that signs up.
+    "owner": {
+      ".read": "auth != null",
+      ".write": "auth != null && !data.exists() && newData.val() === auth.uid"
+    },
+
+    // Homeowner-only settings. kvm_token = the KVM board's KVM_TOKEN: only the homeowner's app gets it, so
+    // family members can't use the KVM (the board refuses input and video without it).
+    "admin": {
+      ".read": "auth != null && root.child('users').child(auth.uid).child('role').val() === 'homeowner'",
+      ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() === 'homeowner'"
+    },
+
+    "users": {
+      // The homeowner sees everybody (to approve family members)
+      ".read": "auth != null && root.child('users').child(auth.uid).child('role').val() === 'homeowner'",
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        // The homeowner can change anyone. A new user can only create their own record, as 'pending' –
+        // or as 'homeowner' together with claiming /owner, if nobody did that yet.
+        ".write": "auth != null && (root.child('users').child(auth.uid).child('role').val() === 'homeowner' || (auth.uid === $uid && !data.exists() && (newData.child('role').val() === 'pending' || (newData.child('role').val() === 'homeowner' && !root.child('owner').exists() && newData.parent().parent().child('owner').val() === auth.uid))))",
+        ".validate": "newData.hasChildren(['name', 'role']) && newData.child('role').isString() && newData.child('role').val().matches(/^(homeowner|family|pending|blocked|device)$/)"
+      }
+    },
+
+    // NAS power. The controller (the S3, an account with role 'device') writes /nas/status and
+    // /nas/last_command. Approved people write /nas/command ("wake"); the controller deletes it when done.
+    "nas": {
+      ".read": "auth != null && root.child('users').child(auth.uid).child('role').val().matches(/^(homeowner|family|device)$/)",
+      ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() === 'device'",
+      "command": {
+        ".write": "auth != null && ((newData.exists() && root.child('users').child(auth.uid).child('role').val().matches(/^(homeowner|family)$/)) || (!newData.exists() && root.child('users').child(auth.uid).child('role').val().matches(/^(homeowner|family|device)$/)))",
+        ".validate": "!newData.exists() || newData.val() === 'wake' || (newData.child('action').val() === 'wake' && newData.child('by').val() === auth.uid)"
+      }
+    },
+
+    // History (power-ons, shutdowns, errors), written by the controller
+    "log": {
+      ".read": "auth != null && root.child('users').child(auth.uid).child('role').val().matches(/^(homeowner|family|device)$/)",
+      ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() === 'device'",
+      ".indexOn": ["at"]
+    }
+  }
+}

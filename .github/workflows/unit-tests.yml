@@ -1,0 +1,60 @@
+# Unit tests that need no hardware, on every push that touches them:
+#  - the KVM calibration math (Unit Tests/kvm_homography), built with g++ and run;
+#  - every board test sketch in Unit Tests/ compiles (so a library or core update can't break them unnoticed);
+#  - the controller firmware (ESP32/nas_controller) compiles.
+# The app's tests (flutter test) run in android-apk.yml.
+name: Unit tests
+
+on:
+  push:
+    paths:
+      - "Unit Tests/**"
+      - "ESP32/nas_controller/**"
+      - "ESP32/SECRETS.example.h"
+      - ".github/workflows/unit-tests.yml"
+  workflow_dispatch:
+
+jobs:
+  homography:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run test_homography
+        working-directory: Unit Tests/kvm_homography
+        run: g++ -std=c++17 -O2 -Wall -I../../ESP32/nas_controller test_homography.cpp -o test_homography && ./test_homography
+
+  sketches:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - uses: actions/cache@v4
+        with:
+          path: ~/.arduino15
+          key: arduino-esp32-3.3.12
+      - name: Install the ESP32 core and libraries
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.12
+          arduino-cli lib install U8g2 "FirebaseClient@2.2.13"
+      - name: Compile every sketch
+        working-directory: Unit Tests
+        run: |
+          fail=0
+          for ino in */*.ino; do
+            dir=$(dirname "$ino")
+            opts="PSRAM=opi,PartitionScheme=huge_app"
+            case "$dir" in S3_hid|S3_abs_mouse) opts="$opts,USBMode=default" ;; esac   # TinyUSB for USB HID
+            [ -f "$dir/SECRETS.h" ] || cp ../ESP32/SECRETS.example.h "$dir/SECRETS.h"   # empty values, build only
+            echo "::group::$dir"
+            if arduino-cli compile --fqbn "esp32:esp32:esp32s3:$opts" "$dir"; then echo "$dir: OK"; else echo "::error::$dir does not compile"; fail=1; fi
+            echo "::endgroup::"
+          done
+          exit $fail
+      - name: Compile the controller firmware (ESP32/nas_controller)
+        run: |
+          [ -f ESP32/nas_controller/SECRETS.h ] || cp ESP32/SECRETS.example.h ESP32/nas_controller/SECRETS.h
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:PSRAM=opi,PartitionScheme=huge_app,USBMode=default" ESP32/nas_controller

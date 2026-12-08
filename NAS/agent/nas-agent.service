@@ -1,0 +1,15 @@
+[Unit]
+Description=NAS agent: file API for the app (port 8095)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Runs as the desktop user (set by install.sh), so the files belong to them and show on their Desktop
+User=__USER__
+EnvironmentFile=-/etc/default/nas-agent
+ExecStart=/usr/bin/python3 /opt/nas-agent/nas_agent.py --quiet $NAS_AGENT_OPTS
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

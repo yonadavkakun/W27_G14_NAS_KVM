@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "228121013492",
+    "firebase_url": "https://nas-kvm-default-rtdb.europe-west1.firebasedatabase.app",
+    "project_id": "nas-kvm",
+    "storage_bucket": "nas-kvm.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:228121013492:android:66e839ce384c96015802a1",
+        "android_client_info": {
+          "package_name": "il.ac.technion.iot.g14.home_nas"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCF5Mde1k09qjCxusb6Qwte1bosPadsrUc"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
