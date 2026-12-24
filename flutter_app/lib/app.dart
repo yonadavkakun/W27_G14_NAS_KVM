@@ -9,7 +9,6 @@ import 'features/files/files_screen.dart';
 import 'features/home/home_screen.dart';
 import 'features/kvm/kvm_client.dart';
 import 'features/kvm/kvm_screen.dart';
-import 'features/nas/nas_screen.dart';
 import 'features/power/power_screen.dart';
 import 'features/settings/settings_screen.dart';
 
@@ -55,15 +54,16 @@ class AppShell extends StatefulWidget {
   State<AppShell> createState() => _AppShellState();
 }
 
-enum AppTab { home, kvm, power, files, nas }
+enum AppTab { home, kvm, power, files }
 
 class _AppShellState extends State<AppShell> {
   AppTab _tab = AppTab.home;
   final _kvmFullscreen = ValueNotifier(false);
   StreamSubscription<String>? _tokenSub;
+  StreamSubscription<NasStatus>? _boardIpSub;
   bool? _subscribedAsHomeowner;
 
-  /// The KVM is for the homeowner only (family members get power, files and the NAS tab). Without Firebase
+  /// The KVM is for the homeowner only (family members get power and files). Without Firebase
   /// (local mode) there are no roles, so it's shown.
   bool get _kvmAllowed => !widget.firebase.configured || widget.firebase.isHomeowner;
 
@@ -83,11 +83,20 @@ class _AppShellState extends State<AppShell> {
   void _onFirebase() {
     final fb = widget.firebase;
     final homeowner = fb.configured && fb.isHomeowner;
+    // "Close all connections" / "Restart the board" through Firebase: homeowner only (database rules too)
+    widget.kvm.controllerCommand = homeowner ? fb.controllerCommand : null;
     if (homeowner == _subscribedAsHomeowner) return;
     _subscribedAsHomeowner = homeowner;
     _tokenSub?.cancel();
     _tokenSub = null;
+    _boardIpSub?.cancel();
+    _boardIpSub = null;
     if (homeowner) {
+      // The board reports its address; with it the KVM works outside the home too (through Tailscale)
+      _boardIpSub = fb.nasStatus().listen(
+        (s) => widget.kvm.setReportedBoardIp(s.brainIp),
+        onError: (Object e) => debugPrint('nas/status: $e'),
+      );
       _tokenSub = fb.kvmToken().listen((t) {
         if (t.isNotEmpty && t != widget.settings.kvmToken) {
           widget.settings.update((s) => s.kvmToken = t);
@@ -103,6 +112,7 @@ class _AppShellState extends State<AppShell> {
   void dispose() {
     widget.firebase.removeListener(_onFirebase);
     _tokenSub?.cancel();
+    _boardIpSub?.cancel();
     _kvmFullscreen.dispose();
     super.dispose();
   }
@@ -131,11 +141,6 @@ class _AppShellState extends State<AppShell> {
       selectedIcon: Icon(Icons.folder),
       label: 'Files',
     ),
-    AppTab.nas: NavigationDestination(
-      icon: Icon(Icons.folder_shared_outlined),
-      selectedIcon: Icon(Icons.folder_shared),
-      label: 'NAS',
-    ),
   };
 
   @override
@@ -151,21 +156,52 @@ class _AppShellState extends State<AppShell> {
       ),
       AppTab.kvm => KvmScreen(client: widget.kvm, settings: widget.settings, fullscreen: _kvmFullscreen),
       AppTab.power => PowerScreen(firebase: widget.firebase, settings: widget.settings, kvm: widget.kvm),
-      AppTab.files => FilesScreen(firebase: widget.firebase, settings: widget.settings),
-      AppTab.nas => NasScreen(firebase: widget.firebase, settings: widget.settings),
+      AppTab.files => FilesScreen(firebase: widget.firebase, settings: widget.settings, kvm: widget.kvm),
     };
     return ValueListenableBuilder<bool>(
       valueListenable: _kvmFullscreen,
-      builder: (context, full, _) => Scaffold(
-        body: page,
-        bottomNavigationBar: full && tab == AppTab.kvm
-            ? null
-            : NavigationBar(
-                selectedIndex: tabs.indexOf(tab),
-                onDestinationSelected: (i) => setState(() => _tab = tabs[i]),
-                destinations: [for (final t in tabs) _destinations[t]!],
-              ),
-      ),
+      builder: (context, full, _) {
+        final hideNav = full && tab == AppTab.kvm;
+        // Sideways: the tabs on a narrow rail at the side, so the pages (the KVM picture) keep the whole height
+        if (!hideNav && MediaQuery.orientationOf(context) == Orientation.landscape) {
+          return Scaffold(
+            body: Row(
+              children: [
+                SafeArea(
+                  right: false,
+                  child: NavigationRail(
+                    selectedIndex: tabs.indexOf(tab),
+                    onDestinationSelected: (i) => setState(() => _tab = tabs[i]),
+                    labelType: NavigationRailLabelType.all,
+                    minWidth: 64,
+                    groupAlignment: 0,
+                    destinations: [
+                      for (final t in tabs)
+                        NavigationRailDestination(
+                          icon: _destinations[t]!.icon,
+                          selectedIcon: _destinations[t]!.selectedIcon,
+                          label: Text(_destinations[t]!.label),
+                        ),
+                    ],
+                  ),
+                ),
+                const VerticalDivider(width: 1),
+                Expanded(child: page),
+              ],
+            ),
+          );
+        }
+        return Scaffold(
+          body: page,
+          bottomNavigationBar: hideNav
+              ? null
+              : NavigationBar(
+                  selectedIndex: tabs.indexOf(tab),
+                  onDestinationSelected: (i) => setState(() => _tab = tabs[i]),
+                  destinations: [for (final t in tabs) _destinations[t]!],
+                ),
+        );
+      },
     );
   }
 }

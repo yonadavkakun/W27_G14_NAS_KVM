@@ -157,8 +157,8 @@ class _KeyboardPanelState extends State<KeyboardPanel> {
                 ],
               ),
             ),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 200),
+            // Takes the rest of the control area (the key grid scrolls when it doesn't fit)
+            Flexible(
               child: SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
                 child: SizedBox(

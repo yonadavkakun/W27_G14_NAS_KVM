@@ -337,11 +337,22 @@ class _NoVideo extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Say why there is no picture: the video starts only after the input connection is open.
+    final reason = client.connection == KvmConnection.failed
+        ? 'Input connection: ${client.lastError ?? 'failed'}'
+        : client.videoError;
+    final open = client.status?.clients;
     final text = client.videoPaused
         ? 'Video paused'
         : client.boardReachable
-        ? 'Waiting for video...'
-        : 'Board not reachable at ${client.host}\nCheck the address in Settings';
+        ? [
+            'Waiting for video...',
+            ?reason,
+            if (open != null) 'Open connections on the board: ${open.$1}/4 (port 80), ${open.$2}/3 (port 81)',
+            if (reason != null) 'Stuck? ⚙ → Connections → Close all connections',
+          ].join('\n')
+        : 'Board not reachable at ${client.host}\nCheck the address in Settings'
+              '${client.controllerCommand != null ? '\nStuck? ⚙ → Connections → Close all / Restart the board' : ''}';
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,

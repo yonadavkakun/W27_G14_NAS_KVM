@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../core/firebase_service.dart';
 import '../../app.dart' show AppTab;
@@ -13,6 +14,8 @@ class HomeScreen extends StatelessWidget {
     required this.onSettings,
     this.kvmAllowed = true,
   });
+  static final _packageInfo = PackageInfo.fromPlatform();
+
   final FirebaseService firebase;
   final void Function(AppTab tab) onOpen;
   final bool kvmAllowed;
@@ -24,7 +27,25 @@ class HomeScreen extends StatelessWidget {
     final text = Theme.of(context).textTheme;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Home NAS'),
+        title: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Home NAS'),
+              FutureBuilder<PackageInfo>(
+                future: _packageInfo,
+                builder: (context, snapshot) {
+                  final info = snapshot.data;
+                  if (info == null) return const SizedBox.shrink();
+                  final parts = [...info.version.split('.'), info.buildNumber];
+                  final version = parts.map((part) => part.padLeft(2, '0')).join('.');
+                  return Text('version $version', style: text.labelSmall);
+                },
+              ),
+            ],
+          ),
+        ),
         actions: [IconButton(tooltip: 'Settings', onPressed: onSettings, icon: const Icon(Icons.settings))],
       ),
       body: ListView(
@@ -65,14 +86,8 @@ class HomeScreen extends StatelessWidget {
           _Tile(
             icon: Icons.folder_outlined,
             title: 'Files',
-            subtitle: 'Your folder on the NAS: download, upload, delete',
+            subtitle: 'Your folder on the NAS (the controller\'s copy while it sleeps), and its Samba address',
             onTap: () => onOpen(AppTab.files),
-          ),
-          _Tile(
-            icon: Icons.folder_shared_outlined,
-            title: 'NAS – network drive',
-            subtitle: 'Shared folder address, status, cached files',
-            onTap: () => onOpen(AppTab.nas),
           ),
         ],
       ),

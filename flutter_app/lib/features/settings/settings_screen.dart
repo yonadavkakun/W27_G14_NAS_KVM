@@ -16,16 +16,40 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
+  static const _customFilesAddress = 'custom';
+  static const _filesAddresses = {
+    '': 'Automatic (local network)',
+    AppSettings.thinkCentreFilesUrl: 'NAS (Tailscale)',
+    _customFilesAddress: 'Add or enter a custom address',
+  };
+
   late final AppSettings s = widget.settings;
   late final _kvmHost = TextEditingController(text: s.kvmHost);
   late final _kvmPort = TextEditingController(text: '${s.kvmPort}');
   late final _kvmVideoPort = TextEditingController(text: '${s.kvmVideoPort}');
   late final _kvmToken = TextEditingController(text: s.kvmToken);
+  late final _cacheToken = TextEditingController(text: s.cacheToken);
   late final _nasIp = TextEditingController(text: s.nasIp);
   late final _nasMac = TextEditingController(text: s.nasMac);
   late final _broadcast = TextEditingController(text: s.broadcastAddress);
   late final _share = TextEditingController(text: s.shareName);
   late final _filesUrl = TextEditingController(text: s.filesUrl);
+  final _filesName = TextEditingController();
+
+  Map<String, String> get _availableFilesAddresses => {
+    ..._filesAddresses,
+    ...s.savedFilesAddresses,
+  };
+
+  late String _filesAddress = _availableFilesAddresses.containsKey(s.filesUrl.trim())
+      ? s.filesUrl.trim()
+      : _customFilesAddress;
+
+  @override
+  void dispose() {
+    _filesName.dispose();
+    super.dispose();
+  }
 
   Future<void> _save() async {
     final mac = _nasMac.text.trim();
@@ -34,17 +58,41 @@ class _SettingsScreenState extends State<SettingsScreen> {
           .showSnackBar(const SnackBar(content: Text('MAC address should look like AA:BB:CC:DD:EE:FF')));
       return;
     }
+    final isCustom = _filesAddress == _customFilesAddress;
+    var filesUrl = isCustom ? _filesUrl.text.trim() : _filesAddress;
+    final filesName = isCustom ? _filesName.text.trim() : '';
+    if (isCustom && (filesUrl.isNotEmpty || filesName.isNotEmpty)) {
+      final hasScheme = filesUrl.contains('://');
+      final url = Uri.tryParse(hasScheme ? filesUrl : 'http://$filesUrl');
+      if (url == null || url.host.isEmpty || (url.scheme != 'http' && url.scheme != 'https')) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('Enter an IP address, hostname, or HTTP(S) URL.')));
+        return;
+      }
+      filesUrl = !hasScheme && !url.hasPort
+          ? url.replace(port: AppSettings.agentPort).toString()
+          : url.toString();
+    }
     await s.update((s) {
       s.kvmHost = _kvmHost.text.trim();
       s.kvmPort = int.tryParse(_kvmPort.text) ?? 80;
       s.kvmVideoPort = int.tryParse(_kvmVideoPort.text) ?? 81;
       s.kvmToken = _kvmToken.text.trim();
+      s.cacheToken = _cacheToken.text.trim();
       s.nasIp = _nasIp.text.trim();
       s.nasMac = mac.toUpperCase();
       s.broadcastAddress = _broadcast.text.trim();
       s.shareName = _share.text.trim();
-      s.filesUrl = _filesUrl.text.trim();
+      s.filesUrl = filesUrl;
+      if (filesName.isNotEmpty) s.savedFilesAddresses[filesUrl] = filesName;
     });
+    if (!mounted) return;
+    if (filesName.isNotEmpty) {
+      setState(() {
+        _filesAddress = filesUrl;
+        _filesName.clear();
+      });
+    }
     widget.kvm.reconnect();
     var msg = 'Saved';
     final fb = widget.firebase;
@@ -114,8 +162,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 8),
           field(_kvmHost, 'Address', hint: '192.168.1.50 or nas-kvm.local', type: TextInputType.url),
           Text(
-            'From outside the home (Tailscale) use the IP address – "nas-kvm.local" only works on the home network. '
-            'Reserve a fixed IP for the board in the router.',
+            'Leave "nas-kvm.local" to use the address the board reports through Firebase – it also works outside '
+            'the home (Tailscale) and after the board joins another network. An IP address typed here is used as is.',
             style: text.bodySmall,
           ),
           const SizedBox(height: 12),
@@ -133,6 +181,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             style: text.bodySmall,
           ),
           const SizedBox(height: 12),
+          field(_cacheToken, 'File cache token (optional)', hint: 'CACHE_READ_TOKEN from SECRETS.h', secret: true),
+          Text(
+            'While the NAS is off, the Files tab shows the copy on the controller (same address, video port).',
+            style: text.bodySmall,
+          ),
+          const SizedBox(height: 12),
           const Divider(height: 32),
           Text('NAS', style: text.titleMedium),
           const SizedBox(height: 8),
@@ -140,15 +194,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
           field(_nasMac, 'NAS MAC address (for Wake-on-LAN)', hint: 'AA:BB:CC:DD:EE:FF'),
           field(_broadcast, 'Broadcast address', hint: '255.255.255.255 or 192.168.1.255', type: TextInputType.url),
           field(_share, 'Shared folder name'),
-          field(
-            _filesUrl,
-            'Files address (optional)',
-            hint: 'empty = http://<NAS IP>:${AppSettings.agentPort}',
-            type: TextInputType.url,
+          DropdownButtonFormField<String>(
+            key: ValueKey(_filesAddress),
+            initialValue: _filesAddress,
+            isExpanded: true,
+            decoration: const InputDecoration(
+              labelText: 'Files and safe shutdown address',
+              border: OutlineInputBorder(),
+            ),
+            items: [
+              for (final address in _availableFilesAddresses.entries)
+                DropdownMenuItem(value: address.key, child: Text(address.value)),
+            ],
+            onChanged: (value) {
+              if (value != null) setState(() => _filesAddress = value);
+            },
           ),
+          if (_filesAddress == _customFilesAddress) ...[
+            const SizedBox(height: 12),
+            field(
+              _filesUrl,
+              'Custom Files address',
+              hint: 'IP, hostname, or URL',
+              type: TextInputType.url,
+            ),
+            field(_filesName, 'Save as (optional)', hint: 'Lab NAS'),
+          ],
+          const SizedBox(height: 8),
           Text(
-            'Leave empty at home: the app uses the NAS address the controller reports. From outside the home, '
-            'the NAS\'s Funnel address (https://….ts.net).',
+            'Choose Automatic on the local network. To use the Tailscale address, connect this phone to the '
+            'team’s Tailscale network first.',
             style: text.bodySmall,
           ),
           const SizedBox(height: 12),

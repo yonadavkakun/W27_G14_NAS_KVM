@@ -127,6 +127,12 @@ class FirebaseService extends ChangeNotifier {
   Future<void> wakeNas() =>
       db.child('nas/command').set({'action': 'wake', 'by': user?.uid, 'byName': userName, 'at': ServerValue.timestamp});
 
+  /// Homeowner only (database rules): "close_connections" (the board closes every KVM connection: apps, browser
+  /// tabs, video viewers) or "restart" (the board restarts). Goes through Firebase, so it works from anywhere and
+  /// even when the board accepts no new connections on the local network.
+  Future<void> controllerCommand(String action) =>
+      db.child('nas/command').set({'action': action, 'by': user?.uid, 'byName': userName, 'at': ServerValue.timestamp});
+
   /// The controller's answer to the last command.
   Stream<LogEntry?> lastCommand() => db
       .child('nas/last_command')
@@ -168,11 +174,14 @@ NasState nasStateFrom(Object? v) => switch (v) {
 
 /// /nas/status written by the controller (or /nas/status on the controller itself, on the local network).
 class NasStatus {
-  NasStatus(this.state, this.updatedAt, this.message, this.ip, {this.controllerOffline = false});
+  NasStatus(this.state, this.updatedAt, this.message, this.ip, {this.controllerOffline = false, this.brainIp = ''});
   final NasState state;
   final DateTime? updatedAt;
   final String message;
   final String ip;
+
+  /// The controller's own address on the home network (brain_ip); '' if it didn't report one.
+  final String brainIp;
 
   /// The controller hasn't written for more than 2.5 minutes (it writes at least every 60 s).
   final bool controllerOffline;
@@ -193,7 +202,8 @@ class NasStatus {
       if ((v['message'] ?? '').toString().isNotEmpty) v['message'].toString(),
     ].join(' · ');
     final offline = updated != null && DateTime.now().difference(updated) > const Duration(seconds: 150);
-    return NasStatus(s, updated, message, ip, controllerOffline: offline);
+    final brain = (v['brain_ip'] ?? '').toString();
+    return NasStatus(s, updated, message, ip, controllerOffline: offline, brainIp: brain == '0.0.0.0' ? '' : brain);
   }
 }
 

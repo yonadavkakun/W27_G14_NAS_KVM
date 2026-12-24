@@ -11,21 +11,7 @@ import 'hid.dart';
 import 'mjpeg.dart';
 
 /// State of the input connection (= control of the computer).
-enum KvmConnection {
-  idle,
-  connecting,
-  connected,
-  failed,
-
-  /// Someone else is in control; see [KvmClient.controllerName]. No automatic retry.
-  busy,
-
-  /// Someone else took over from us; see [KvmClient.takenBy]. No automatic retry.
-  takenOver,
-
-  /// The user pressed "Disconnect" (or the app went to the background). No automatic retry.
-  disconnected,
-}
+enum KvmConnection { idle, connecting, connected, failed }
 
 /// Where the picture comes from.
 enum VideoSource {
@@ -63,9 +49,12 @@ class KvmStatus {
   int get api => (json['api'] as num?)?.toInt() ?? 1;
   bool get tokenRequired => json['token'] == true;
 
-  /// Who is in control right now ('' = nobody). Firmware API 4.
-  String get controller => (json['controller'] ?? '').toString();
-  int get controllerIdleS => (json['controller_idle_s'] as num?)?.toInt() ?? 0;
+  /// Open connections on the board: (port 80, port 81), or null with older firmware.
+  (int, int)? get clients {
+    final c = json['clients'];
+    if (c is! List || c.length < 2) return null;
+    return ((c[0] as num).toInt(), (c[1] as num).toInt());
+  }
 
   /// Width / height of the camera image.
   double get aspect => resolutions[res]?.aspect ?? 16 / 9;
@@ -102,8 +91,8 @@ class NasScreenStatus {
 /// `m X Y` move (image coords), `M X Y` move (screen coords), `R DX DY` relative move (trackpad),
 /// `T a|r` which mouse gets buttons/wheel (absolute / relative), `b MASK` hold buttons, `c MASK N` click,
 /// `w V H` wheel, `d U` / `u U` key down / up (HID usage), `r` release all, `t TEXT` type, `p` ping.
-/// The board replies `pong`, `outside`, `busy IDLE_S NAME` (someone else is in control) and
-/// `taken NAME` (NAME took over from us).
+/// With a token, the first line is `a TOKEN`. The board replies `pong` and `outside`.
+/// Several apps may be connected at once ("one controller at a time" is planned).
 class KvmClient extends ChangeNotifier {
   KvmClient(this.settings) {
     settings.addListener(_onSettingsChanged);
@@ -112,8 +101,9 @@ class KvmClient extends ChangeNotifier {
 
   final AppSettings settings;
 
-  /// Name shown to others ("Dana is using the KVM"). Set by main.dart from the signed-in user.
-  String Function() userName = () => 'someone';
+  /// Sends a command to the board through Firebase ("close_connections", "restart"). Set by app.dart for the
+  /// homeowner only; null otherwise (then [closeAllConnections] asks the board directly).
+  Future<void> Function(String action)? controllerCommand;
 
   KvmConnection connection = KvmConnection.idle;
   String? lastError;
@@ -121,16 +111,12 @@ class KvmClient extends ChangeNotifier {
   KvmStatus? status;
   bool boardReachable = false;
 
-  /// When [connection] is [KvmConnection.busy]: who is in control, and for how long they sent no input.
-  String? controllerName;
-  int controllerIdleS = 0;
-
-  /// When [connection] is [KvmConnection.takenOver]: who took over.
-  String? takenBy;
-
   /// Latest frame (JPEG bytes) from [source].
   final frame = ValueNotifier<Uint8List?>(null);
   bool videoOk = false;
+
+  /// Why the last video request failed (null while frames arrive).
+  String? videoError;
   bool videoPaused = false;
   double videoFps = 0;
   VideoSource source = VideoSource.camera;
@@ -154,9 +140,8 @@ class KvmClient extends ChangeNotifier {
   http.Client? _http; // status / settings
   http.Client? _videoHttp; // the running video request (closed to stop it at once)
   DateTime? _pingSentAt;
-  bool _hiddenWhileConnected = false;
 
-  /// Call from the KVM screen's initState / dispose. Leaving the KVM screen gives up control.
+  /// Call from the KVM screen's initState / dispose. Leaving the KVM screen closes the connections.
   void start() {
     if (_users++ == 0) _open();
   }
@@ -172,40 +157,36 @@ class KvmClient extends ChangeNotifier {
     _open();
   }
 
-  /// Take control (again): after "Disconnect", "busy" or "taken". [force] = take over from whoever is in control.
-  void connect({bool force = false}) {
-    if (!active) return;
-    _dropControl();
-    _connectWs(force: force);
+  /// The board's address. With the default name (`nas-kvm.local`, or empty) the address the board reports in
+  /// Firebase is used: a `.local` name only works on the home network and not through Tailscale, and the board's
+  /// IP changes when it joins another network. An IP address typed in the settings always wins (e.g. a mock board).
+  String get host {
+    final typed = _hostOf(settings.kvmHost);
+    final named = typed.isEmpty || typed.toLowerCase().endsWith('.local');
+    return named && reportedBoardIp.isNotEmpty ? reportedBoardIp : typed;
   }
 
-  /// Give up control, so someone else can connect. Keys and buttons are released on the computer.
-  void disconnect() {
-    _dropControl();
-    connection = KvmConnection.disconnected;
+  /// brain_ip from Firebase /nas/status ('' = not known). Set by app.dart.
+  String reportedBoardIp = '';
+
+  void setReportedBoardIp(String ip) {
+    final v = ip.trim() == '0.0.0.0' ? '' : ip.trim();
+    if (v == reportedBoardIp) return;
+    final before = host;
+    reportedBoardIp = v;
+    if (host == before) return;
+    reconnect();
     notifyListeners();
   }
 
-  /// The app went to the background: give up control (a phone in a pocket must not block the others).
-  void appHidden() {
-    if (!active) return;
-    if (connection == KvmConnection.connected ||
-        connection == KvmConnection.connecting ||
-        connection == KvmConnection.failed) {
-      _hiddenWhileConnected = true;
-      disconnect();
-    }
-  }
+  /// The NAS address for its screen stream: the one the board reports (it finds the NAS on the network, and the
+  /// hotspot's addresses change), else the NAS IP address setting.
+  String get nasHost =>
+      reportedNasIp.isNotEmpty && reportedNasIp != '0.0.0.0' ? reportedNasIp : _hostOf(settings.nasIp);
 
-  /// The app is back: reconnect if [appHidden] disconnected it (without taking over from anyone).
-  void appShown() {
-    if (!active || !_hiddenWhileConnected) return;
-    _hiddenWhileConnected = false;
-    if (connection == KvmConnection.disconnected) connect();
-  }
-
-  String get host => _hostOf(settings.kvmHost);
-  String get nasHost => _hostOf(settings.nasIp);
+  /// nas_ip from the board's /nas/status ('' = not known yet).
+  String reportedNasIp = '';
+  DateTime _nasIpCheckedAt = DateTime(2000);
 
   static String _hostOf(String s) {
     var h = s.trim().replaceFirst(RegExp(r'^[a-z]+://'), '');
@@ -228,15 +209,10 @@ class KvmClient extends ChangeNotifier {
       Uri(scheme: 'http', host: host, port: settings.kvmVideoPort, path: path, queryParameters: _authQuery);
   Uri _nasScreenUri(String path) =>
       Uri(scheme: 'http', host: nasHost, port: settings.nasScreenPort, path: path, queryParameters: _tokenQuery);
-  Uri _wsUri({required bool force}) => Uri(
-    scheme: 'ws',
-    host: host,
-    port: settings.kvmPort,
-    path: '/ws',
-    queryParameters: {...?_tokenQuery, 'name': userName(), if (force) 'force': '1'},
-  );
+  Uri get _wsUri => Uri(scheme: 'ws', host: host, port: settings.kvmPort, path: '/ws', queryParameters: _tokenQuery);
 
   void _open() {
+    _failures = 0;
     _http = http.Client();
     _connectWs();
     _pingTimer = Timer.periodic(const Duration(seconds: 2), (_) => _ping());
@@ -251,7 +227,6 @@ class KvmClient extends ChangeNotifier {
     _http?.close();
     _http = null;
     connection = KvmConnection.idle;
-    _hiddenWhileConnected = false;
   }
 
   /// Close the input connection and the video (releasing everything held on the computer first).
@@ -270,12 +245,10 @@ class KvmClient extends ChangeNotifier {
     heldButtons = 0;
   }
 
-  Future<void> _connectWs({bool force = false}) async {
+  Future<void> _connectWs() async {
     connection = KvmConnection.connecting;
-    controllerName = null;
-    takenBy = null;
     notifyListeners();
-    final ch = WebSocketChannel.connect(_wsUri(force: force));
+    final ch = WebSocketChannel.connect(_wsUri);
     _ws = ch;
     try {
       await ch.ready.timeout(const Duration(seconds: 5));
@@ -287,6 +260,10 @@ class KvmClient extends ChangeNotifier {
     if (_ws != ch) return;
     connection = KvmConnection.connected;
     lastError = null;
+    _failures = 0;
+    // The token as the first message: ESP-IDF 5.5 never shows the board the handshake URL (?k=).
+    final hello = tokenLine;
+    if (hello != null) _send(hello);
     _syncMouseTarget(force: true); // tell the board which mouse to use (trackpad = relative)
     notifyListeners();
     _wsSub = ch.stream.listen(
@@ -304,12 +281,26 @@ class KvmClient extends ChangeNotifier {
     _startVideo();
   }
 
+  int _failures = 0;
+
+  /// Wait before the next attempt: 2, 4, 8, then 15 s. Each attempt opens new connections on the board, which
+  /// has few sockets, so retrying every 2 s forever makes a full board worse.
+  Duration get _retryDelay => Duration(seconds: _failures <= 1 ? 2 : (_failures == 2 ? 4 : (_failures == 3 ? 8 : 15)));
+
+  /// `a TOKEN`, the first message on the input connection; null without a token.
+  @visibleForTesting
+  String? get tokenLine {
+    final token = settings.kvmToken.trim();
+    return token.isEmpty ? null : 'a $token';
+  }
+
   void _wsFailed(String why) {
     connection = KvmConnection.failed; // first: don't send to a connection that is gone
     _dropControl();
     lastError = why;
+    _failures++;
     notifyListeners();
-    if (active) _reconnectTimer = Timer(const Duration(seconds: 2), _connectWs);
+    if (active) _reconnectTimer = Timer(_retryDelay, _connectWs);
   }
 
   @visibleForTesting
@@ -322,21 +313,6 @@ class KvmClient extends ChangeNotifier {
       notifyListeners();
     } else if (msg == 'outside') {
       _events.add('That point is outside the screen (re-calibrate if this is wrong)');
-    } else if (msg.startsWith('busy ')) {
-      // busy <idle seconds> <name>
-      final rest = msg.substring(5);
-      final sp = rest.indexOf(' ');
-      controllerIdleS = int.tryParse(sp < 0 ? rest : rest.substring(0, sp)) ?? 0;
-      controllerName = sp < 0 ? 'someone' : rest.substring(sp + 1);
-      connection = KvmConnection.busy; // first: _dropControl must not send "release all" to the other user
-      _dropControl();
-      notifyListeners();
-    } else if (msg.startsWith('taken')) {
-      // taken <name>
-      takenBy = msg.length > 6 ? msg.substring(6) : 'someone';
-      connection = KvmConnection.takenOver; // first: the board already released our keys
-      _dropControl();
-      notifyListeners();
     } else if (msg.startsWith('err')) {
       _events.add('Board: $msg');
     }
@@ -352,7 +328,9 @@ class KvmClient extends ChangeNotifier {
   Future<void> refreshStatus() async {
     final c = _http;
     if (c == null) return;
-    await Future.wait([_refreshBoard(c), _refreshNasScreen(c)]);
+    await Future.wait([_refreshBoard(c), _refreshNasIp(c)]);
+    if (c != _http) return;
+    await _refreshNasScreen(c);
     if (c != _http) return;
     _checkVideoSource();
     notifyListeners();
@@ -366,10 +344,23 @@ class KvmClient extends ChangeNotifier {
       status = s;
       boardReachable = true;
       if (firstTime && s.api < 4) {
-        _events.add('The board runs old firmware: flash ESP32/nas_controller again (one controller at a time, faster video)');
+        _events.add('The board runs old firmware: flash ESP32/nas_controller again (faster video)');
       }
     } catch (_) {
       boardReachable = false;
+    }
+  }
+
+  /// Every 10 s: where the board sees the NAS.
+  Future<void> _refreshNasIp(http.Client c) async {
+    if (settings.videoSource == 'camera' || DateTime.now().difference(_nasIpCheckedAt).inSeconds < 10) return;
+    _nasIpCheckedAt = DateTime.now();
+    try {
+      final r = await c.get(_uri('/nas/status')).timeout(const Duration(seconds: 2));
+      final ip = ((jsonDecode(r.body) as Map)['nas_ip'] ?? '').toString().trim();
+      if (ip.isNotEmpty) reportedNasIp = ip;
+    } catch (_) {
+      // board not reachable: keep the last known address
     }
   }
 
@@ -421,6 +412,53 @@ class KvmClient extends ChangeNotifier {
     } catch (_) {
       return 'unreachable';
     }
+  }
+
+  /// Close every connection on the board (apps, browser tabs, video viewers – ours too; we reconnect).
+  /// Through Firebase when [controllerCommand] is set (works even when the board takes no new connections),
+  /// otherwise straight to the board. Returns a message for the user.
+  Future<String> closeAllConnections() async {
+    final cmd = controllerCommand;
+    if (cmd != null) {
+      try {
+        await cmd('close_connections');
+        _scheduleReconnect();
+        return 'Sent: the board will close all connections (the result appears in the Power tab, "Last command")';
+      } catch (e) {
+        return 'Could not send the command: $e';
+      }
+    }
+    try {
+      final r = await http.get(_uri('/connections/close')).timeout(const Duration(seconds: 4));
+      _scheduleReconnect();
+      return r.statusCode == 200 ? 'Board: ${r.body}' : 'Board answered ${r.statusCode}: ${r.body}';
+    } catch (e) {
+      return 'Could not reach the board: $e';
+    }
+  }
+
+  /// Restart the board (homeowner, through Firebase). It is back in about 10–20 s.
+  Future<String> restartBoard() async {
+    final cmd = controllerCommand;
+    if (cmd == null) return 'Only the homeowner can restart the board (through Firebase)';
+    try {
+      await cmd('restart');
+      _scheduleReconnect(const Duration(seconds: 15));
+      return 'Sent: the board restarts in a few seconds and is back in about 15 s';
+    } catch (e) {
+      return 'Could not send the command: $e';
+    }
+  }
+
+  /// After closing connections / restarting: start over with fresh connections and short retries.
+  void _scheduleReconnect([Duration after = const Duration(seconds: 3)]) {
+    if (!active) return;
+    Timer(after, () {
+      if (!active) return;
+      _close();
+      _open();
+      notifyListeners();
+    });
   }
 
   Future<bool> setVideo({String? res, int? quality, bool? mirror, bool? flip}) {
@@ -518,6 +556,7 @@ class KvmClient extends ChangeNotifier {
 
   void _gotFrame(Uint8List bytes) {
     frame.value = bytes;
+    videoError = null;
     _frames++;
     final elapsed = DateTime.now().difference(_windowStart).inMilliseconds;
     if (elapsed >= 2000) {
@@ -532,11 +571,20 @@ class KvmClient extends ChangeNotifier {
     }
   }
 
-  void _videoLost() {
-    if (videoOk) {
+  void _videoLost([Object? error]) {
+    final why = error == null ? null : _describe(error);
+    if (videoOk || why != videoError) {
       videoOk = false;
+      videoError = why;
       notifyListeners();
     }
+  }
+
+  static String _describe(Object e) {
+    final s = e.toString();
+    if (s.contains('HTTP 401')) return 'The board refused the video: wrong KVM token (HTTP 401)';
+    if (e is TimeoutException) return 'The board did not answer in time (it may have no free connections)';
+    return s.length > 160 ? '${s.substring(0, 160)}…' : s;
   }
 
   /// One frame per request: the next frame is requested only after this one arrived.
@@ -548,9 +596,9 @@ class KvmClient extends ChangeNotifier {
         if (gen != _videoGen) return;
         if (r.statusCode != 200) throw Exception('HTTP ${r.statusCode}');
         _gotFrame(r.bodyBytes);
-      } catch (_) {
+      } catch (e) {
         if (gen != _videoGen) return;
-        _videoLost();
+        _videoLost(e);
         await Future<void>.delayed(const Duration(seconds: 1));
       }
     }
@@ -560,6 +608,7 @@ class KvmClient extends ChangeNotifier {
   Future<void> _streamLoop(int gen, http.Client c) async {
     final nas = source == VideoSource.nasScreen;
     while (gen == _videoGen) {
+      Object? error;
       try {
         // The board has one video slot: make a stale viewer (e.g. an app that was closed) let go of it
         // (through the status connection: the board keeps only a few sockets open on port 80)
@@ -576,11 +625,11 @@ class KvmClient extends ChangeNotifier {
           if (gen != _videoGen) return;
           parser.add(chunk);
         }
-      } catch (_) {
-        // dropped, timed out, or the client was closed by _stopVideo
+      } catch (e) {
+        error = e; // dropped, timed out, or the client was closed by _stopVideo
       }
       if (gen != _videoGen) return;
-      _videoLost();
+      _videoLost(error ?? 'The board ended the video stream');
       await Future<void>.delayed(const Duration(seconds: 1));
     }
   }
@@ -688,12 +737,26 @@ class KvmClient extends ChangeNotifier {
     }
   }
 
+  bool? _trackpadSetting;
+
+  /// Follows settings.trackpadMode when it changes (and on connect).
   void _syncMouseTarget({bool force = false}) {
     final want = settings.trackpadMode;
-    if (!force && want == _relTarget) return;
-    _relTarget = want;
+    if (!force && want == _trackpadSetting) return;
+    _trackpadSetting = want;
+    _setMouseTarget(want, force: force);
+  }
+
+  /// The trackpad under the picture is being used: its buttons and wheel must go to the relative mouse (the
+  /// absolute mouse would first jump the pointer back to its own last position). Taps on the picture still work
+  /// afterwards: they move the pointer with the absolute mouse, and the click lands where the pointer is.
+  void useTrackpadMouse() => _setMouseTarget(true);
+
+  void _setMouseTarget(bool relative, {bool force = false}) {
+    if (!force && relative == _relTarget) return;
+    _relTarget = relative;
     if (heldButtons != 0) heldButtons = 0; // the board releases the buttons when switching
-    if (connection == KvmConnection.connected || debugSink != null) _send('T ${want ? 'r' : 'a'}');
+    if (connection == KvmConnection.connected || debugSink != null) _send('T ${relative ? 'r' : 'a'}');
   }
 
   int heldButtons = 0;

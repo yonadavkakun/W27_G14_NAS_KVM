@@ -30,7 +30,8 @@ Future<String> saveDownload(http.StreamedResponse r, String name, void Function(
     await for (final chunk in r.stream) {
       sink.add(chunk);
       got += chunk.length;
-      onProgress(got, r.contentLength);
+      // The board's cache sends chunked responses, with the size in X-File-Size
+      onProgress(got, r.contentLength ?? int.tryParse(r.headers['x-file-size'] ?? ''));
     }
     await sink.close();
     if (await file.exists()) await file.delete();

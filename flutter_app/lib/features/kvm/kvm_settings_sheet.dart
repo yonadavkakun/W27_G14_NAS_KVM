@@ -32,6 +32,92 @@ String _sourceText(KvmClient c, AppSettings s) {
   };
 }
 
+/// What the board says about its connections, and the homeowner's "close them all" / "restart" buttons.
+class _ConnectionsSection extends StatefulWidget {
+  const _ConnectionsSection({required this.client});
+  final KvmClient client;
+
+  @override
+  State<_ConnectionsSection> createState() => _ConnectionsSectionState();
+}
+
+class _ConnectionsSectionState extends State<_ConnectionsSection> {
+  bool _busy = false;
+
+  Future<void> _run(Future<String> Function() action) async {
+    setState(() => _busy = true);
+    final msg = await action();
+    if (!mounted) return;
+    setState(() => _busy = false);
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _confirmRestart() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Restart the board?'),
+        content: const Text(
+          'The KVM and the controller are off for about 15 seconds. The NAS keeps running. '
+          'Keys and mouse buttons held on the NAS are released.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Restart')),
+        ],
+      ),
+    );
+    if (ok ?? false) await _run(widget.client.restartBoard);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.client;
+    final text = Theme.of(context).textTheme;
+    final open = c.status?.clients;
+    final admin = c.controllerCommand != null;
+    final lines = [
+      if (!c.boardReachable) 'The board does not answer at ${c.host}.',
+      if (open != null) 'Open on the board: ${open.$1} of 4 (port 80), ${open.$2} of 3 (port 81).',
+      if (c.lastError != null && c.connection == KvmConnection.failed) 'Input connection: ${c.lastError}',
+      if (c.videoError != null) 'Video: ${c.videoError}',
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Connections', style: text.titleMedium),
+        const SizedBox(height: 4),
+        Text(lines.isEmpty ? 'Connected.' : lines.join('\n'), style: text.bodyMedium),
+        const SizedBox(height: 4),
+        Text(
+          'Phones and browser tabs that left the KVM open keep connections on the board, which has room for only '
+          'a few. "Close all connections" drops all of them (this app reconnects by itself).'
+          '${admin ? ' Both buttons go through the cloud, so they work even when the board does not answer here.' : ''}',
+          style: text.bodySmall,
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            FilledButton.tonalIcon(
+              onPressed: _busy || (!admin && !c.boardReachable) ? null : () => _run(c.closeAllConnections),
+              icon: const Icon(Icons.link_off),
+              label: const Text('Close all connections'),
+            ),
+            if (admin)
+              OutlinedButton.icon(
+                onPressed: _busy ? null : _confirmRestart,
+                icon: const Icon(Icons.restart_alt),
+                label: const Text('Restart the board'),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
 class _KvmSettingsSheet extends StatefulWidget {
   const _KvmSettingsSheet({required this.client, required this.settings});
   final KvmClient client;
@@ -61,6 +147,8 @@ class _KvmSettingsSheetState extends State<_KvmSettingsSheet> {
             controller: scroll,
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
             children: [
+              _ConnectionsSection(client: c),
+              const Divider(height: 32),
               Text('Calibration', style: text.titleMedium),
               const SizedBox(height: 4),
               Text(

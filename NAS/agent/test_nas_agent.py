@@ -52,6 +52,70 @@ class FakeFirebase(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class FakeBoard(BaseHTTPRequestHandler):
+    """The board's /cache API (ESP32/nas_controller/nas_cache.h), in memory."""
+    protocol_version = "HTTP/1.1"
+    files = {}            # path -> (bytes, mtime)
+    tree = None
+    token = "board-secret"
+    max_file_mb = 1
+
+    def log_message(self, *a):
+        pass
+
+    def reply(self, status, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def path_param(self):
+        return urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+
+    def route(self):
+        return urllib.parse.urlsplit(self.path).path
+
+    def do_GET(self):
+        r = self.route()
+        if r == "/cache/stats":
+            return self.reply(200, {"mounted": True, "budget_mb": 2048, "max_file_mb": self.max_file_mb,
+                                    "files": len(self.files)})
+        if r == "/cache/list":
+            return self.reply(200, [{"path": p, "size": len(b), "mtime": m} for p, (b, m) in self.files.items()])
+        self.reply(404, {"error": "no"})
+
+    def body(self):
+        return self.rfile.read(int(self.headers["Content-Length"]))
+
+    def authorized(self):
+        if self.headers.get("X-Cache-Token") == self.token:
+            return True
+        self.body()
+        self.reply(401, {"error": "token"})
+        return False
+
+    def do_PUT(self):
+        if not self.authorized():
+            return
+        r, q = self.route(), self.path_param()
+        if r == "/cache/tree":
+            type(self).tree = json.loads(self.body())
+            return self.reply(200, {"ok": True})
+        data = self.body()
+        if len(data) > self.max_file_mb * 1024 ** 2:
+            return self.reply(413, {"error": "big"})
+        self.files[q["path"][0]] = (data, int(q["mtime"][0]))
+        self.reply(201, {"ok": True})
+
+    def do_DELETE(self):
+        if not self.authorized():
+            return
+        self.files.pop(self.path_param()["path"][0], None)
+        self.reply(200, {"ok": True})
+
+
 def serve(handler):
     s = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=s.serve_forever, daemon=True).start()
@@ -63,7 +127,10 @@ class AgentTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         cls.fb = serve(FakeFirebase)
+        cls.board = serve(FakeBoard)
         parser_args = ["--root", cls.tmp, "--db-url", f"http://127.0.0.1:{cls.fb.server_port}",
+                       "--cache-url", f"http://127.0.0.1:{cls.board.server_port}", "--cache-token", "board-secret",
+                       "--cache-recent", "2", "--cache-interval", "3600",
                        "--max-upload-mb", "1", "--keep-free-mb", "0", "--quiet",
                        "--shutdown-delay", "1", "--shutdown-cmd", f"touch {os.path.join(cls.tmp, 'SHUTDOWN')}"]
         # main() binds the port itself; pick a free one first
@@ -223,6 +290,48 @@ class AgentTest(unittest.TestCase):
             self.assertIsNone(self.j("GET", "/api/activity", uid="fam1")[1]["shutdown"])
         finally:
             nas_agent.activity_reasons = real
+
+    def test_cache_sync(self):
+        import time
+        users_dir = os.path.join(self.tmp, "users")
+        self.j("GET", "/api/me", uid="fam2")
+        folder = self.users()["fam2"]
+        for name, data in [("c1.txt", b"one"), ("c2.txt", b"two"), ("c3.txt", b"three")]:
+            self.assertEqual(self.j("PUT", f"/api/upload?path={name}", uid="fam2", data=data)[0], 201)
+            time.sleep(1.1)                                  # recent.json keeps whole seconds
+        self.req("GET", "/api/download?path=c1.txt", uid="fam2")   # c1 is now the most recent
+        # family can read the state, only the homeowner can sync on demand
+        self.assertEqual(self.j("POST", "/api/cache/sync", uid="fam2")[0], 403)
+        st, body = self.j("POST", "/api/cache/sync", uid="owner1")
+        self.assertEqual(st, 200, body)
+        self.assertTrue(body["ok"], body)
+        # --cache-recent 2: the two most recently used files, under users/<folder>/
+        self.assertIn(f"{folder}/c1.txt", FakeBoard.files)
+        self.assertIn(f"{folder}/c3.txt", FakeBoard.files)
+        self.assertNotIn(f"{folder}/c2.txt", FakeBoard.files)
+        self.assertEqual(FakeBoard.files[f"{folder}/c1.txt"][0], b"one")
+        paths = {e["path"] for e in FakeBoard.tree["entries"]}
+        self.assertIn(f"{folder}/c2.txt", paths)             # the tree has everything, cached or not
+        self.assertIn(folder, paths)
+        self.assertEqual(FakeBoard.tree["folders"]["fam2"], folder)   # uid -> folder, for family users offline
+        # a file changed on the NAS is uploaded again; a deleted one is removed from the board
+        with open(os.path.join(users_dir, folder, "c1.txt"), "wb") as f:
+            f.write(b"one, edited")
+        os.utime(os.path.join(users_dir, folder, "c1.txt"), (time.time() + 5, time.time() + 5))
+        self.assertEqual(self.j("DELETE", "/api/files?path=c3.txt", uid="fam2")[0], 200)
+        self.assertTrue(self.j("POST", "/api/cache/sync", uid="owner1")[1]["ok"])
+        self.assertEqual(FakeBoard.files[f"{folder}/c1.txt"][0], b"one, edited")
+        self.assertNotIn(f"{folder}/c3.txt", FakeBoard.files)
+        st, body = self.j("GET", "/api/cache", uid="fam2")
+        self.assertEqual((st, body["enabled"], body["ok"]), (200, True, True))
+        # a wrong token: the sync reports the error instead of failing silently
+        FakeBoard.token = "other"
+        try:
+            body = self.j("POST", "/api/cache/sync", uid="owner1")[1]
+            self.assertFalse(body["ok"])
+            self.assertIn("401", body["error"])
+        finally:
+            FakeBoard.token = "board-secret"
 
     def test_activity_reasons_run_without_errors(self):
         self.assertIsInstance(nas_agent.activity_reasons(), list)   # real ss/loginctl, if this machine has them

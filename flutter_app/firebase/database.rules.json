@@ -27,12 +27,13 @@
 
     // NAS power. The controller (the S3, an account with role 'device') writes /nas/status and
     // /nas/last_command. Approved people write /nas/command ("wake"); the controller deletes it when done.
+    // The homeowner can also send "close_connections" (close every KVM connection) and "restart" (the board).
     "nas": {
       ".read": "auth != null && root.child('users').child(auth.uid).child('role').val().matches(/^(homeowner|family|device)$/)",
       ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() === 'device'",
       "command": {
         ".write": "auth != null && ((newData.exists() && root.child('users').child(auth.uid).child('role').val().matches(/^(homeowner|family)$/)) || (!newData.exists() && root.child('users').child(auth.uid).child('role').val().matches(/^(homeowner|family|device)$/)))",
-        ".validate": "!newData.exists() || newData.val() === 'wake' || (newData.child('action').val() === 'wake' && newData.child('by').val() === auth.uid)"
+        ".validate": "!newData.exists() || newData.val() === 'wake' || (newData.child('by').val() === auth.uid && (newData.child('action').val() === 'wake' || ((newData.child('action').val() === 'close_connections' || newData.child('action').val() === 'restart') && root.child('users').child(auth.uid).child('role').val() === 'homeowner')))"
       }
     },
 

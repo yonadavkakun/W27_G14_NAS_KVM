@@ -28,17 +28,24 @@ class _ShutdownCardState extends State<ShutdownCard> {
   DateTime? _shutdownAt;
 
   FilesApi? _api;
-  String _apiUrl = '';
 
-  FilesApi get api {
-    final url = widget.settings.filesBaseUrl(widget.reportedNasIp);
-    if (_api == null || url != _apiUrl) {
-      _api?.close();
-      _api = FilesApi(url, widget.firebase.idToken);
-      _apiUrl = url;
-    }
-    return _api!;
+  /// The agent at the first address that answers (home network first, then Tailscale); kept while it works.
+  Future<FilesApi> _connect() async {
+    final candidates = widget.settings.filesCandidates(widget.reportedNasIp);
+    final current = _api;
+    if (current != null && candidates.contains(current.baseUrl)) return current;
+    final url = await firstReachableAgent(candidates);
+    if (url == null) throw FilesApiException(503, 'The NAS agent did not answer (${candidates.join(' / ')})');
+    _api?.close();
+    return _api = FilesApi(url, widget.firebase.idToken);
   }
+
+  void _disconnect() {
+    _api?.close();
+    _api = null;
+  }
+
+  FilesApi get api => _api ?? (throw const FilesApiException(503, 'The NAS agent is not reachable'));
 
   @override
   void initState() {
@@ -60,7 +67,7 @@ class _ShutdownCardState extends State<ShutdownCard> {
 
   Future<void> _refresh() async {
     try {
-      final a = await api.activity();
+      final a = await (await _connect()).activity();
       if (!mounted) return;
       setState(() {
         _activity = a;
@@ -68,6 +75,7 @@ class _ShutdownCardState extends State<ShutdownCard> {
         _shutdownAt = a.shutdownInS == null ? null : DateTime.now().add(Duration(seconds: a.shutdownInS!));
       });
     } catch (e) {
+      _disconnect(); // look for the agent again next time (the phone may have changed networks)
       if (!mounted) return;
       setState(() {
         _error = e;

@@ -34,7 +34,7 @@ Nothing is connected to the motherboard's pins. The controller reaches the NAS o
 - **Controller:** Wi-Fi to the router. Sends Wake-on-LAN, talks to Firebase, streams the KVM video.
 - **NAS:** Ethernet cable to the router. Wake-on-LAN needs a wired connection.
 - **Phone app:** Firebase for turning the NAS on and for its state. The KVM (controller) and the files and safe
-  shutdown (NAS agent) on the home network; from outside the home through Tailscale (planned).
+  shutdown (NAS agent) on the home network; from outside the home through Tailscale.
 
 ## Connections
 | Connection | What it carries | Wiring |

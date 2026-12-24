@@ -24,6 +24,8 @@ if [ ! -f /etc/default/nas-agent ]; then
   cat > /etc/default/nas-agent <<EOF
 # Options for /opt/nas-agent/nas_agent.py (see --help). Then: sudo systemctl restart nas-agent
 #   --port 8095  --root DIR  --max-upload-mb 2048  --keep-free-mb 2048
+#   File cache on the board: --cache-url http://nas-kvm.local:81 (default; "" = off)  --cache-token <CACHE_TOKEN>
+#   --cache-recent 50  --cache-max-file-mb 20  --cache-interval 300
 NAS_AGENT_OPTS="--port 8095 --root $ROOT"
 EOF
 fi

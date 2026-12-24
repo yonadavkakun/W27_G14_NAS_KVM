@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -8,6 +9,7 @@ import 'hid.dart';
 import 'keyboard_panel.dart';
 import 'kvm_client.dart';
 import 'kvm_settings_sheet.dart';
+import 'trackpad_pad.dart';
 import 'video_surface.dart';
 
 /// Remote control of the NAS computer: its screen (camera), mouse and keyboard.
@@ -27,7 +29,6 @@ class _KvmScreenState extends State<KvmScreen> {
   final _transform = TransformationController();
   final _physicalDown = <int>{};
   StreamSubscription<String>? _eventsSub;
-  late final AppLifecycleListener _lifecycle;
 
   bool _keyboardOpen = false;
   bool _zoomMode = false;
@@ -53,15 +54,12 @@ class _KvmScreenState extends State<KvmScreen> {
     _keyboardFocus.addListener(() {
       if (!_keyboardFocus.hasFocus) _releasePhysical();
     });
-    // In the background the app gives up control, so it never blocks the others; back in front it reconnects
-    _lifecycle = AppLifecycleListener(onHide: c.appHidden, onShow: c.appShown);
   }
 
   @override
   void dispose() {
     _releasePhysical();
     _eventsSub?.cancel();
-    _lifecycle.dispose();
     c.forceCamera = false;
     c.stop();
     _keyboardFocus.dispose();
@@ -131,15 +129,21 @@ class _KvmScreenState extends State<KvmScreen> {
       title: const Text('Controls'),
       content: const SingleChildScrollView(
         child: Text(
-          'TAP TO CLICK mode\n'
+          'LAYOUT: the picture at the top (on the left when the phone is sideways), the controls below it '
+          '(on the right). "Keys" switches the controls to the keyboard, "Mouse" back to the trackpad.\n\n'
+          'TRACKPAD (below the picture) – a real mouse, like a laptop\n'
+          '• Slide one finger – move the pointer · Tap – click · Two-finger tap – right click\n'
+          '• Long press, then drag – drag · Two fingers – scroll\n'
+          '• Left / Middle / Right stay pressed while your finger is on them (hold one and move on the pad to drag)\n\n'
+          'ON THE PICTURE, TAP TO CLICK mode\n'
           '• Tap – click where you tap (button chosen below the video)\n'
           '• Two quick taps – double click\n'
           '• Long press – right click\n'
           '• Long press, then drag – drag (select text, move windows)\n'
           '• Swipe with one finger – move the pointer without clicking\n'
           '• Two fingers – scroll (up/down and sideways)\n\n'
-          'TRACKPAD mode – a real mouse; doesn\'t need the camera picture or the calibration\n'
-          '• Slide one finger anywhere on the screen – move the pointer\n'
+          'ON THE PICTURE, TRACKPAD mode (mouse icon in the bar) – the picture works like the trackpad\n'
+          '• Slide one finger anywhere on the picture – move the pointer\n'
           '• Tap – click · Two-finger tap – right click\n'
           '• Long press, then drag – drag · Two fingers – scroll\n\n'
           'ZOOM button – pinch and pan the picture to read small text; taps still click.\n\n'
@@ -170,161 +174,119 @@ class _KvmScreenState extends State<KvmScreen> {
             children: [
               if (!_calibrating && (c.status?.calibrationStale ?? false)) _staleBanner(),
               if (_calibrating) _calibrationBanner(),
-              if (_noControl)
-                Expanded(child: _noControlView())
-              else
-                Expanded(
-                  child: Listener(
-                    // touching the video gives the physical keyboard back to the pass-through
-                    // (unless the phone's keyboard is in use)
-                    onPointerDown: (_) {
-                      if (!_typingFocus.hasFocus) _keyboardFocus.requestFocus();
-                    },
-                    child: Stack(
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, box) {
+                    // By the phone's orientation, not by the space left: the phone's keyboard makes the area
+                    // short and wide, and the layout must not flip then.
+                    if (MediaQuery.orientationOf(context) == Orientation.landscape) {
+                      // Landscape: the picture on the left, the controls on the right
+                      final panel = (box.maxWidth * 0.42).clamp(300.0, 440.0);
+                      return Row(
+                        children: [
+                          Expanded(child: _video(full)),
+                          const VerticalDivider(width: 1),
+                          SizedBox(
+                            width: panel,
+                            child: _controls(header: !full),
+                          ),
+                        ],
+                      );
+                    }
+                    // Portrait: the picture at the top, as tall as it needs for the full width; the controls
+                    // below. When the phone's keyboard opens, the picture gets smaller but stays visible.
+                    const minControls = 230.0;
+                    final want = box.maxWidth / c.pictureAspect;
+                    final videoH = math.max(110.0, math.min(want, box.maxHeight - minControls));
+                    return Column(
                       children: [
-                        Positioned.fill(
-                          child: VideoSurface(
-                            client: c,
-                            trackpad: s.trackpadMode,
-                            trackpadSpeed: s.trackpadSpeed,
-                            zoomMode: _zoomMode,
-                            tapButton: _tapButton,
-                            calibrating: _calibrating,
-                            calibrationPoints: List.unmodifiable(_calPoints),
-                            onCalibrationPoint: _addCalibrationPoint,
-                            transform: _transform,
-                          ),
-                        ),
-                        if (full)
-                          Positioned(
-                            top: 8,
-                            right: 8,
-                            child: SafeArea(
-                              child: IconButton.filledTonal(
-                                tooltip: 'Exit full screen',
-                                onPressed: () => _setFullscreen(false),
-                                icon: const Icon(Icons.fullscreen_exit),
-                              ),
-                            ),
-                          ),
+                        SizedBox(height: videoH, child: _video(full)),
+                        const Divider(height: 1),
+                        Expanded(child: _controls()),
                       ],
-                    ),
-                  ),
+                    );
+                  },
                 ),
-              if (!_noControl) _mouseBar(),
-              if (_keyboardOpen && !_noControl) KeyboardPanel(client: c, typingFocus: _typingFocus),
+              ),
             ],
           ),
         );
         if (full) return Scaffold(backgroundColor: Colors.black, body: body);
+        // Sideways there is no top bar: its buttons are at the top of the controls, the picture gets the height
+        if (MediaQuery.orientationOf(context) == Orientation.landscape) return Scaffold(body: SafeArea(child: body));
         return Scaffold(
-          appBar: AppBar(
-            title: const Text('KVM'),
-            actions: [
-              _ConnectionChip(client: c),
-              if (c.connection == KvmConnection.connected || c.connection == KvmConnection.connecting)
-                IconButton(
-                  tooltip: 'Disconnect – let someone else use the KVM',
-                  onPressed: c.disconnect,
-                  icon: const Icon(Icons.link_off),
-                ),
-              IconButton(tooltip: 'Help', onPressed: _showHelp, icon: const Icon(Icons.help_outline)),
-              IconButton(tooltip: 'Video, calibration, mouse', onPressed: _openSettings, icon: const Icon(Icons.tune)),
-              IconButton(
-                tooltip: 'Full screen',
-                onPressed: () => _setFullscreen(true),
-                icon: const Icon(Icons.fullscreen),
-              ),
-            ],
-          ),
+          appBar: AppBar(title: const Text('KVM'), actions: _topActions()),
           body: body,
         );
       },
     );
   }
 
-  /// Not in control: someone else is, they took over, or we disconnected.
-  bool get _noControl => switch (c.connection) {
-    KvmConnection.busy || KvmConnection.takenOver || KvmConnection.disconnected => true,
-    _ => false,
-  };
-
-  Widget _noControlView() {
-    final text = Theme.of(context).textTheme;
-    String ago(int s) => s < 60 ? '$s s' : '${s ~/ 60} min';
-    final (icon, title, body) = switch (c.connection) {
-      KvmConnection.busy => (
-        Icons.lock_outline,
-        '${c.controllerName ?? 'Someone'} is using the KVM',
-        'Only one person can control the computer at a time. '
-            'Their last input was ${ago(c.controllerIdleS)} ago; after 5 minutes without input you can connect '
-            'without taking over.',
-      ),
-      KvmConnection.takenOver => (
-        Icons.swap_horiz,
-        '${c.takenBy ?? 'Someone'} took over the KVM',
-        'Your keys and mouse buttons were released on the computer.',
-      ),
-      _ => (Icons.link_off, 'Disconnected', 'Someone else can use the KVM now.'),
-    };
-    final canTakeOver = c.connection != KvmConnection.disconnected;
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 56),
-              const SizedBox(height: 12),
-              Text(title, style: text.titleLarge, textAlign: TextAlign.center),
-              const SizedBox(height: 8),
-              Text(body, style: text.bodyMedium, textAlign: TextAlign.center),
-              const SizedBox(height: 20),
-              Wrap(
-                spacing: 12,
-                runSpacing: 8,
-                alignment: WrapAlignment.center,
-                children: [
-                  FilledButton.icon(
-                    onPressed: () => c.connect(),
-                    icon: const Icon(Icons.link),
-                    label: Text(canTakeOver ? 'Try again' : 'Connect'),
-                  ),
-                  if (canTakeOver)
-                    OutlinedButton.icon(
-                      onPressed: _confirmTakeOver,
-                      icon: const Icon(Icons.swap_horiz),
-                      label: const Text('Take over'),
-                    ),
-                ],
-              ),
-            ],
+  /// The picture (camera or NAS screen) with every gesture on it.
+  Widget _video(bool full) => Listener(
+    // touching the video gives the physical keyboard back to the pass-through
+    // (unless the phone's keyboard is in use)
+    onPointerDown: (_) {
+      if (!_typingFocus.hasFocus) _keyboardFocus.requestFocus();
+    },
+    child: Stack(
+      children: [
+        Positioned.fill(
+          child: VideoSurface(
+            client: c,
+            trackpad: s.trackpadMode,
+            trackpadSpeed: s.trackpadSpeed,
+            zoomMode: _zoomMode,
+            tapButton: _tapButton,
+            calibrating: _calibrating,
+            calibrationPoints: List.unmodifiable(_calPoints),
+            onCalibrationPoint: _addCalibrationPoint,
+            transform: _transform,
           ),
         ),
-      ),
-    );
-  }
+        if (full)
+          Positioned(
+            top: 8,
+            right: 8,
+            child: SafeArea(
+              child: IconButton.filledTonal(
+                tooltip: 'Exit full screen',
+                onPressed: () => _setFullscreen(false),
+                icon: const Icon(Icons.fullscreen_exit),
+              ),
+            ),
+          ),
+      ],
+    ),
+  );
 
-  Future<void> _confirmTakeOver() async {
-    final who = c.controllerName ?? c.takenBy ?? 'the other user';
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Take over the KVM?'),
-        content: Text(
-          '$who will be disconnected in the middle of their work. Their held keys and mouse buttons '
-          'are released.',
+  List<Widget> _topActions() => [
+    _ConnectionChip(client: c),
+    IconButton(tooltip: 'Help', onPressed: _showHelp, icon: const Icon(Icons.help_outline)),
+    IconButton(tooltip: 'Video, calibration, mouse', onPressed: _openSettings, icon: const Icon(Icons.tune)),
+    IconButton(tooltip: 'Full screen', onPressed: () => _setFullscreen(true), icon: const Icon(Icons.fullscreen)),
+  ];
+
+  /// Everything that controls the computer: the mouse bar, and below it the trackpad or the keyboard.
+  /// [header]: the top bar's status and buttons too (sideways, where there is no top bar).
+  Widget _controls({bool header = false}) => Material(
+    color: Theme.of(context).colorScheme.surfaceContainerLow,
+    child: Column(
+      children: [
+        if (header)
+          SizedBox(
+            height: 44,
+            child: Row(mainAxisAlignment: MainAxisAlignment.end, children: _topActions()),
+          ),
+        _mouseBar(),
+        Expanded(
+          child: _keyboardOpen
+              ? KeyboardPanel(client: c, typingFocus: _typingFocus)
+              : TrackpadPanel(client: c, speed: s.trackpadSpeed),
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Take over')),
-        ],
-      ),
-    );
-    if (ok ?? false) c.connect(force: true);
-  }
+      ],
+    ),
+  );
 
   void _setFullscreen(bool on) {
     widget.fullscreen.value = on;
@@ -445,8 +407,8 @@ class _KvmScreenState extends State<KvmScreen> {
                   _keyboardFocus.requestFocus();
                 }
               },
-              icon: Icon(_keyboardOpen ? Icons.keyboard_hide : Icons.keyboard),
-              label: Text(_keyboardOpen ? 'Hide' : 'Keys'),
+              icon: Icon(_keyboardOpen ? Icons.mouse_outlined : Icons.keyboard),
+              label: Text(_keyboardOpen ? 'Mouse' : 'Keys'),
             ),
           ),
         ],
@@ -469,9 +431,6 @@ class _ConnectionChip extends StatelessWidget {
       ),
       KvmConnection.connected => (Colors.amber, c.videoPaused ? 'video paused' : 'no video'),
       KvmConnection.connecting => (Colors.amber, 'connecting'),
-      KvmConnection.busy => (Colors.orange, 'in use'),
-      KvmConnection.takenOver => (Colors.orange, 'taken over'),
-      KvmConnection.disconnected => (Colors.grey, 'disconnected'),
       _ => (Colors.red, c.boardReachable ? 'input offline' : 'offline'),
     };
     return Tooltip(

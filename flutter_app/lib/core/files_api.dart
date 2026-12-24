@@ -122,6 +122,32 @@ class FilesApi {
   void close() => _client.close();
 }
 
+/// The first of [candidates] (agent base URLs, best first) whose /api/health answers within [timeout], or null.
+/// All are asked at once, so this takes at most [timeout] – instead of waiting for a long request to an address
+/// that can't be reached (e.g. the Tailscale address while Tailscale is off).
+Future<String?> firstReachableAgent(
+  List<String> candidates, {
+  Duration timeout = const Duration(seconds: 2),
+  http.Client? client,
+}) async {
+  final c = client ?? http.Client();
+  try {
+    final answers = [
+      for (final url in candidates)
+        c
+            .get(FilesApi(url, () async => null, client: c).uri('health'))
+            .timeout(timeout)
+            .then((r) => r.statusCode == 200, onError: (Object _) => false),
+    ];
+    for (var i = 0; i < candidates.length; i++) {
+      if (await answers[i]) return candidates[i];
+    }
+    return null;
+  } finally {
+    if (client == null) c.close();
+  }
+}
+
 class NasEntry {
   const NasEntry(this.name, this.isDir, this.size, this.modified);
   final String name;

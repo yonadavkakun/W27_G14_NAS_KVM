@@ -25,11 +25,20 @@ API (all paths are relative to what the user sees; "" = the top):
     POST   /api/shutdown[?force=1]          shut down in --shutdown-delay seconds (60). Refused with 409 and the
                                             reasons if someone is using the NAS; force=1 = homeowner only.
     POST   /api/shutdown/cancel             cancel a scheduled shutdown (any approved user)
+    GET    /api/cache                       the last sync with the board's file cache (any approved user)
+    POST   /api/cache/sync                  sync now (homeowner)
+
+File cache (the board's microSD card, ESP32/nas_controller/nas_cache.h): while the NAS is off, the app browses the
+folder tree and opens recent files from the board. The agent keeps it filled: every --cache-interval seconds, a few
+seconds after a change, and before every shutdown it sends the board the whole folder tree and copies of the files
+opened or uploaded most recently in the app (--cache-recent, up to --cache-max-file-mb each), and removes copies of
+files that changed or were deleted on the NAS. --cache-url "" turns it off.
 Errors: {"error": "..."} with 400 / 401 / 403 / 404 / 409 / 411 / 413 / 502.
 """
 
 import argparse
 import base64
+import http.client
 import json
 import mimetypes
 import os
@@ -267,6 +276,9 @@ class Handler(BaseHTTPRequestHandler):
             reasons = activity_reasons()
             return self.send_json(200, {"busy": bool(reasons), "reasons": reasons, "shutdown": shutdown_info(),
                                         "last_error": shutdown_state["error"]})
+        if r == "/api/cache":
+            self.user()
+            return self.send_json(200, {"enabled": bool(args.cache_url), "url": args.cache_url, **cache_state})
         if r == "/api/files":
             return self.list_dir(self.user())
         if r == "/api/download":
@@ -282,6 +294,10 @@ class Handler(BaseHTTPRequestHandler):
         r = self.route()
         if r == "/api/shutdown":
             return self.shutdown(self.user())
+        if r == "/api/cache/sync":
+            if self.user()["role"] != "homeowner":
+                raise ApiError(403, "homeowner only")
+            return self.send_json(200, {"enabled": bool(args.cache_url), **cache_sync(reason="app")})
         if r == "/api/shutdown/cancel":
             user = self.user()
             return self.send_json(200, {"ok": True, "cancelled": cancel_shutdown(), "by": user["name"]})
@@ -296,6 +312,7 @@ class Handler(BaseHTTPRequestHandler):
         if os.path.exists(full):
             raise ApiError(409, "already exists")
         os.makedirs(full)
+        cache_wake.set()                          # the tree changed
         self.send_json(201, {"ok": True, "path": rel})
 
     def _delete(self):
@@ -315,6 +332,7 @@ class Handler(BaseHTTPRequestHandler):
             os.rmdir(full)
         else:
             os.remove(full)
+            touch_recent(full, removed=True)
         self.send_json(200, {"ok": True})
 
     def shutdown(self, user):
@@ -381,6 +399,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.cors()
         self.end_headers()
+        if start == 0:
+            touch_recent(full)
         with Transfer(), open(full, "rb") as f:
             f.seek(start)
             left = length
@@ -422,10 +442,184 @@ class Handler(BaseHTTPRequestHandler):
                     f.write(chunk)
                     left -= len(chunk)
             os.replace(tmp, full)
+            touch_recent(full)
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
         self.send_json(201, {"ok": True, "path": rel, "size": length})
+
+
+# ---------- file cache on the board (see the docstring) ----------
+cache_lock = threading.Lock()                 # one sync at a time
+cache_wake = threading.Event()                # set after a change: sync soon
+cache_state = {"last_sync": 0, "ok": None, "error": "", "uploaded": 0, "deleted": 0, "cached": 0, "tree_entries": 0}
+recent_lock = threading.Lock()
+CACHE_RECENT_KEEP = 500                       # how many recently used files recent.json remembers
+
+
+def recent_file():
+    return os.path.join(args.root, "recent.json")
+
+
+def users_rel(full):
+    """The path relative to users/ ("bob/photos/a.jpg"): the same for every user, and what the board stores."""
+    return os.path.relpath(full, os.path.realpath(users_dir())).replace(os.sep, "/")
+
+
+def load_recent():
+    try:
+        with open(recent_file(), encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def touch_recent(full, removed=False):
+    """Remember that a file was opened or uploaded in the app (or forget it), and sync the cache soon."""
+    rel = users_rel(full)
+    with recent_lock:
+        recent = load_recent()
+        if removed:
+            recent.pop(rel, None)
+        else:
+            recent[rel] = int(time.time())
+        if len(recent) > CACHE_RECENT_KEEP:
+            recent = dict(sorted(recent.items(), key=lambda kv: kv[1], reverse=True)[:CACHE_RECENT_KEEP])
+        tmp = recent_file() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(recent, f, ensure_ascii=False)
+        os.replace(tmp, recent_file())
+    cache_wake.set()
+
+
+def folder_tree():
+    """Every folder and file under users/ (hidden and .part files left out), for browsing while the NAS is off."""
+    entries = []
+    base = users_dir()
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        rel_dir = os.path.relpath(dirpath, base).replace(os.sep, "/")
+        for d in dirnames:
+            p = d if rel_dir == "." else f"{rel_dir}/{d}"
+            try:
+                entries.append({"path": p, "dir": True, "size": 0, "mtime": int(os.stat(os.path.join(dirpath, d)).st_mtime)})
+            except OSError:
+                pass
+        for n in sorted(filenames):
+            if n.startswith(".") or n.endswith(".part"):
+                continue
+            try:
+                st = os.stat(os.path.join(dirpath, n))
+            except OSError:
+                continue
+            p = n if rel_dir == "." else f"{rel_dir}/{n}"
+            entries.append({"path": p, "dir": False, "size": st.st_size, "mtime": int(st.st_mtime)})
+    return entries
+
+
+class Board:
+    """The board's /cache API (port 81)."""
+
+    def __init__(self, url, token, timeout=20):
+        u = urllib.parse.urlsplit(url)
+        self.host, self.port = u.hostname, u.port or 80
+        self.token, self.timeout = token, timeout
+
+    def request(self, method, path, query=None, body=None, length=None):
+        url = path + ("?" + urllib.parse.urlencode(query) if query else "")
+        c = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        try:
+            c.putrequest(method, url)
+            if self.token:
+                c.putheader("X-Cache-Token", self.token)
+            if body is not None:
+                c.putheader("Content-Length", str(length if length is not None else len(body)))
+            c.endheaders()
+            if isinstance(body, bytes):
+                c.send(body)
+            elif body is not None:                       # a file: stream it
+                while True:
+                    chunk = body.read(CHUNK)
+                    if not chunk:
+                        break
+                    c.send(chunk)
+            r = c.getresponse()
+            data = r.read()
+            if r.status >= 300:
+                raise ApiError(502, f"board: {method} {path} -> {r.status} {data[:200].decode(errors='replace')}")
+            return json.loads(data) if data else None
+        finally:
+            c.close()
+
+
+def cache_sync(deadline=None, reason=""):
+    """One sync. Returns cache_state. deadline (time.time()) stops it early, e.g. before a shutdown."""
+    if not args.cache_url:
+        return cache_state
+    if not cache_lock.acquire(timeout=max(0.0, (deadline or time.time() + 600) - time.time())):
+        return cache_state
+    uploaded = deleted = 0
+    try:
+        board = Board(args.cache_url, args.cache_token)
+        stats = board.request("GET", "/cache/stats")
+        if not stats.get("mounted"):
+            raise ApiError(502, "board: no microSD card")
+        tree = folder_tree()
+        board.request("PUT", "/cache/tree",
+                      body=json.dumps({"generated": int(time.time()), "folders": load_users(), "entries": tree},
+                                      ensure_ascii=False).encode())
+        on_nas = {e["path"]: e for e in tree if not e["dir"]}
+        cached = {e["path"]: e for e in board.request("GET", "/cache/list")}
+        # what should be cached: the most recently used files that still exist and fit
+        max_file = min(args.cache_max_file_mb, stats.get("max_file_mb", args.cache_max_file_mb)) * 1024 ** 2
+        budget = stats.get("budget_mb", 0) * 1024 ** 2 or 1 << 62
+        wanted, total = [], 0
+        for path, _ in sorted(load_recent().items(), key=lambda kv: kv[1], reverse=True):
+            e = on_nas.get(path)
+            if not e or e["size"] > max_file or total + e["size"] > budget:
+                continue
+            wanted.append(e)
+            total += e["size"]
+            if len(wanted) >= args.cache_recent:
+                break
+        wanted_paths = {e["path"] for e in wanted}
+        # remove copies that are gone or out of date on the NAS (an up-to-date copy stays even if no longer recent;
+        # the board drops the least recently used when it needs room)
+        for path, c in cached.items():
+            e = on_nas.get(path)
+            if not e or (path not in wanted_paths and (e["size"], e["mtime"]) != (c["size"], c["mtime"])):
+                board.request("DELETE", "/cache/file", {"path": path})
+                deleted += 1
+        # upload the missing / changed ones, least recent first, so the most recent ends up newest on the board
+        for e in reversed(wanted):
+            if deadline and time.time() > deadline:
+                break
+            c = cached.get(e["path"])
+            if c and (c["size"], c["mtime"]) == (e["size"], e["mtime"]):
+                continue
+            with open(os.path.join(users_dir(), *e["path"].split("/")), "rb") as f:
+                board.request("PUT", "/cache/file", {"path": e["path"], "mtime": e["mtime"]}, body=f, length=e["size"])
+            uploaded += 1
+        final = board.request("GET", "/cache/stats")
+        cache_state.update(ok=True, error="", cached=final.get("files", 0), tree_entries=len(tree))
+    except Exception as e:  # the board is off / unreachable / full: try again next time
+        cache_state.update(ok=False, error=getattr(e, "message", None) or str(e) or e.__class__.__name__)
+    finally:
+        cache_state.update(last_sync=int(time.time()), uploaded=uploaded, deleted=deleted, reason=reason)
+        cache_lock.release()
+    if not args.quiet or not cache_state["ok"]:
+        print(f"cache sync ({reason}): " + ("ok" if cache_state["ok"] else cache_state["error"]) +
+              f", uploaded {uploaded}, deleted {deleted}", flush=True)
+    return cache_state
+
+
+def cache_loop():
+    while True:
+        changed = cache_wake.wait(args.cache_interval)
+        if changed:
+            time.sleep(5)                     # let a burst of uploads finish first
+            cache_wake.clear()
+        cache_sync(reason="change" if changed else "timer")
 
 
 # ---------- activity and shutdown ----------
@@ -505,6 +699,7 @@ def do_shutdown():
     with shutdown_lock:
         shutdown_state["timer"] = None
     print(f"shutting down (requested by {shutdown_state['by']})", flush=True)
+    cache_sync(deadline=time.time() + args.cache_shutdown_s, reason="shutdown")   # the last copy before it sleeps
     try:
         r = subprocess.run(shlex.split(args.shutdown_cmd), capture_output=True, text=True, timeout=30)
         err = "" if r.returncode == 0 else (r.stderr.strip() or f"exit {r.returncode}")
@@ -524,6 +719,7 @@ def schedule_shutdown(by):
         t.daemon = True
         shutdown_state.update(timer=t, at=time.time() + args.shutdown_delay, by=by, error="")
         t.start()
+    cache_wake.set()                              # sync during the countdown; the one at shutdown is then quick
     notify_desktop("The NAS will shut down", f"In {args.shutdown_delay} seconds, requested by {by} from the app. "
                    "Save your work. It can be cancelled from the app.")
 
@@ -564,12 +760,23 @@ def main(argv=None):
     p.add_argument("--shutdown-delay", type=int, default=60, help="seconds between the request and the shutdown")
     p.add_argument("--shutdown-cmd", default="sudo -n /usr/bin/systemctl poweroff -i",
                    help="install.sh allows exactly this command for the agent's user in /etc/sudoers.d/nas-agent")
+    p.add_argument("--cache-url", default="http://nas-kvm.local:81",
+                   help='the board\'s file cache ("" = off)')
+    p.add_argument("--cache-token", default="", help="CACHE_TOKEN from the board's SECRETS.h")
+    p.add_argument("--cache-recent", type=int, default=50, help="how many recently used files to keep on the board")
+    p.add_argument("--cache-max-file-mb", type=int, default=20)
+    p.add_argument("--cache-interval", type=int, default=300, help="seconds between syncs while the NAS is on")
+    p.add_argument("--cache-shutdown-s", type=int, default=40, help="at most this long for the sync before shutdown")
     p.add_argument("--quiet", action="store_true")
     args = p.parse_args(argv)
     args.db_url = args.db_url.rstrip("/")
     args.max_upload = args.max_upload_mb * 1024 ** 2
     args.keep_free = args.keep_free_mb * 1024 ** 2
     os.makedirs(users_dir(), exist_ok=True)
+    args.cache_url = args.cache_url.rstrip("/")
+    if args.cache_url:
+        cache_wake.set()                          # first sync a few seconds after start
+        threading.Thread(target=cache_loop, daemon=True).start()
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
     server.daemon_threads = True
     print(f"nas-agent on http://{args.bind}:{args.port}  files in {args.root}", flush=True)

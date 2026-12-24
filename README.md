@@ -8,8 +8,8 @@ A home NAS that is off by default. An ESP32 wakes it on demand from a Flutter ap
 * ESP32: source code for the esp side (firmware).
 * Documentation: wiring diagram + basic operating instructions
 * Unit Tests: tests for individual hardware components (input / output devices)
-* flutter_app : dart code for our Flutter app (tabs: Home, KVM, Power, Files, NAS). See `flutter_app/README.md`.
-* NAS: code that runs on the NAS computer itself: `NAS/agent` (file API for the app + safe shutdown, port 8095) and `NAS/screen_stream` (the NAS screen to the app).
+* flutter_app : dart code for our Flutter app (tabs: Home, KVM, Power, Files). See `flutter_app/README.md`.
+* NAS: code that runs on the NAS computer itself: `NAS/agent` (file API for the app, safe shutdown, and filling the controller's file cache; port 8095) and `NAS/screen_stream` (the NAS screen to the app).
 * Parameters: contains description of parameters and settings that can be modified IN YOUR CODE
 * Assets: link to 3D printed parts, Audio files used in this project, Fritzing file for connection diagram (FZZ format) etc
 

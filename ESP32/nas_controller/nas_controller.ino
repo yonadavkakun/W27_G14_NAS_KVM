@@ -20,13 +20,17 @@
 //                               /input coordinates are always image coordinates; the board maps them to the screen.
 //   http://<board-ip>/status    JSON: uptime, Wi-Fi signal, stream state, FPS, video settings, calibration
 //   http://<board-ip>/takeover  disconnect the current video viewer, so a new one can start (the page calls it)
+//   http://<board-ip>/connections/close  close every other connection on ports 80 and 81 (apps, tabs, viewers).
+//                               The homeowner's app can also ask for it through Firebase, which works even when
+//                               the board accepts no new connections (see nas_power.h).
 //   ws://<board-ip>/ws          ordered input stream for the Flutter app: key down/up, mouse move/buttons/wheel,
 //                               text (see "Input over WebSocket" below and flutter_app/README.md).
-//                               ?name=<who>&force=1: one controller at a time (see "One controller at a time")
+//                               With KVM_TOKEN the first message is  a <token>  (see "Several apps" below).
 //   http://<board-ip>/nas/status   NAS power state (JSON);  POST /nas/wake  sends Wake-on-LAN (see nas_power.h)
 //   http://<board-ip>:81/stream MJPEG live video (one viewer at a time) – smooth, but lags on a slow network
 //   http://<board-ip>:81/frame  one fresh JPEG frame; the page asks for the next one only after showing this one,
 //                               so frames never pile up in the network (low-latency mode, the default)
+//   http://<board-ip>:81/cache/...  the file cache on the microSD card (see nas_cache.h)
 //
 // Arduino IDE (Tools): board "ESP32S3 Dev Module", PSRAM "OPI PSRAM",
 //   Partition Scheme "Huge APP (3MB No OTA/1MB SPIFFS)", USB Mode "USB-OTG (TinyUSB)",
@@ -51,6 +55,7 @@
 #include "camera_pins.h"
 #include "homography.h"
 #include "nas_power.h"                     // Wake-on-LAN, NAS up/down, Firebase
+#include "nas_cache.h"                     // file cache on the microSD card (served on port 81)
 
 // Optional KVM access token: put  #define KVM_TOKEN "something"  in SECRETS.h. Then everything that controls the
 // computer or shows its screen needs it: /ws?k=<token> (as before), and auth=<token> on /input, /key, /type, /capture,
@@ -60,11 +65,10 @@
 #ifndef KVM_TOKEN
 #define KVM_TOKEN ""
 #endif
-#define KVM_API_VERSION 4                  // reported in /status; 2 = /ws input stream, wheel, held keys/buttons;
-                                           // 3 = relative mouse (trackpad mode); 4 = one controller at a time
-                                           // (busy / taken messages, controller name in /status)
-#define CONTROL_LOCK_IDLE_S 300            // a controller that sent no input for this long can be replaced without
-                                           // "take over" (e.g. someone left the app open on the KVM screen)
+#define KVM_API_VERSION 6                  // reported in /status; 2 = /ws input stream, wheel, held keys/buttons;
+                                           // 3 = relative mouse (trackpad mode); 4 = one controller at a time;
+                                           // 5 = no control lock for now (last phase), token as "a <token>" on /ws;
+                                           // 6 = absolute mouse as Pointer (its clicks work on Linux, abs_mouse.h)
 #define INPUT_IDLE_RELEASE_MS 5000         // held keys/buttons are released if the app goes silent this long
 
 // ---------- Settings ----------
@@ -397,20 +401,17 @@ static esp_err_t typeHandler(httpd_req_t *req) {
 // When the connection closes, or nothing arrives for INPUT_IDLE_RELEASE_MS while something is held (the app pings
 // every 2 s), everything is released, so a dropped phone connection can't leave a key or button stuck down.
 //
-// One controller at a time. The app connects with  /ws?name=<who is connecting>  (and &k=<token> if KVM_TOKEN is set).
-//   - Nobody in control: accepted.
-//   - Someone in control, who sent input in the last CONTROL_LOCK_IDLE_S: the new app gets
-//       busy <IDLE_S> <NAME>      (NAME = who is in control, IDLE_S = seconds since their last input)
-//     and the connection is closed. The app shows it and does NOT reconnect by itself.
-//   - Someone in control but idle longer than that, or the new app connects with &force=1 ("Take over"): the new app
-//     is accepted and the previous one gets
-//       taken <NAME>              (NAME = who took over)
-//     before its connection is closed. That app also does not reconnect by itself.
-// The app releases control by closing the WebSocket ("Disconnect", leaving the KVM screen, app in the background).
+// Several apps may be connected at once: there is no lock on who controls the computer for now ("one controller
+// at a time" is planned). wsFd = the connection that sent input last; when it
+// closes, everything it held is released.
+//
+// KVM_TOKEN on /ws: the app's first message is  a <token>. ESP-IDF 5.5 (arduino-esp32 3.3.x) answers the WebSocket
+// handshake by itself and never calls the handler for it, so the firmware can't read ?k= from the URL (older cores
+// can: then the URL token counts too). Input from a connection without the right token closes it.
 static int wsFd = -1;
 static volatile uint32_t wsLastMsgMs = 0;            // any message, pings included (stuck-key watchdog)
-static volatile uint32_t wsLastInputMs = 0;          // real input only (the control lock)
-static char wsName[40] = "";                         // who is in control (UTF-8)
+static int wsAuthFds[8];                             // connections that sent the right token (with KVM_TOKEN)
+static int wsAuthCount = 0;
 static bool pointerOutside = false;
 static bool relTarget = false;                       // b / c / w go to the relative mouse (trackpad mode)
 static uint32_t keysHeld[8] = {0};                   // bit per HID usage 0..255
@@ -530,79 +531,31 @@ static void runInputCommand(httpd_req_t *req, char *line) {
   }
 }
 
-// Copy a user name for messages and JSON: no control characters, quotes or backslashes, and never cut in the
-// middle of a UTF-8 character (names may be in Hebrew).
-static void cleanName(char *dst, size_t size, const char *src) {
-  size_t n = 0;
-  for (; *src && n + 1 < size; src++) {
-    const unsigned char ch = (unsigned char)*src;
-    if (ch < 0x20 || ch == '"' || ch == '\\' || ch == 0x7F) continue;
-    dst[n++] = (char)ch;
-  }
-  dst[n] = 0;
-  size_t lead = n;                                   // find the start of the last character
-  while (lead > 0 && ((unsigned char)dst[lead - 1] & 0xC0) == 0x80) lead--;
-  if (lead > 0 && ((unsigned char)dst[lead - 1] & 0x80)) {
-    const unsigned char b = (unsigned char)dst[lead - 1];
-    const size_t need = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : 2;
-    if (n - (lead - 1) < need) dst[lead - 1] = 0;    // incomplete last character: drop it
-  }
-  if (!dst[0]) strncpy(dst, "someone", size - 1);
+static bool wsAuthorized(int fd) {
+  if (!strlen(KVM_TOKEN)) return true;
+  for (int i = 0; i < wsAuthCount; i++) if (wsAuthFds[i] == fd) return true;
+  return false;
 }
-
-static void wsSendTo(httpd_handle_t hd, int fd, const char *text) {
-  httpd_ws_frame_t f = {};
-  f.type = HTTPD_WS_TYPE_TEXT;
-  f.payload = (uint8_t *)text;
-  f.len = strlen(text);
-  httpd_ws_send_frame_async(hd, fd, &f);
+static void wsAuthorize(int fd) {
+  if (wsAuthorized(fd) || !strlen(KVM_TOKEN)) return;
+  if (wsAuthCount < (int)(sizeof(wsAuthFds) / sizeof(wsAuthFds[0]))) wsAuthFds[wsAuthCount++] = fd;
+}
+static void wsForget(int fd) {
+  for (int i = 0; i < wsAuthCount; i++)
+    if (wsAuthFds[i] == fd) { wsAuthFds[i] = wsAuthFds[--wsAuthCount]; return; }
 }
 
 static esp_err_t wsHandler(httpd_req_t *req) {
-  if (req->method == HTTP_GET) {                     // handshake (already answered by the server)
-    char q[256] = {0}, k[64] = {0}, rawName[128] = {0}, name[sizeof(wsName)];
-    httpd_req_get_url_query_str(req, q, sizeof(q));
-    if (strlen(KVM_TOKEN) &&
-        (httpd_query_key_value(q, "k", k, sizeof(k)) != ESP_OK || strcmp(k, KVM_TOKEN))) {
-      Serial.println("ws: wrong token, closing");
-      return ESP_FAIL;                               // closes the connection
-    }
-    httpd_query_key_value(q, "name", rawName, sizeof(rawName));   // may be cut short: cleanName copes
-    urlDecode(rawName);
-    cleanName(name, sizeof(name), rawName);
-    const bool force = queryInt(q, "force", 0) == 1;
+  const int fd = httpd_req_to_sockfd(req);
 
-    const int fd = httpd_req_to_sockfd(req);
-    if (wsFd >= 0 && wsFd != fd) {                   // someone is in control
-      const uint32_t idleS = (millis() - wsLastInputMs) / 1000;
-      if (!force && idleS < CONTROL_LOCK_IDLE_S) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "busy %lu %s", (unsigned long)idleS, wsName);
-        wsReply(req, msg);
-        httpd_sess_trigger_close(req->handle, fd);
-        Serial.printf("ws: %s tried to connect, but %s is in control (idle %lu s)\n", name, wsName,
-                      (unsigned long)idleS);
-        return ESP_OK;
-      }
-      char msg[64];
-      snprintf(msg, sizeof(msg), "taken %s", name);
-      wsSendTo(req->handle, wsFd, msg);              // tell the previous app, so it doesn't reconnect
-      releaseAllInput();
-      httpd_sess_trigger_close(req->handle, wsFd);
-      Serial.printf("ws: %s took over from %s\n", name, wsName);
-    }
-    wsFd = fd;
-    strncpy(wsName, name, sizeof(wsName) - 1);
-    wsLastMsgMs = wsLastInputMs = millis();
-    pointerOutside = false;
-    relTarget = false;                               // the app sends "T r" if it is in trackpad mode
-    Serial.printf("ws: %s connected\n", wsName);
+  if (req->method == HTTP_GET) {                     // older ESP-IDF only: the handshake, with the URL
+    char q[256] = {0}, k[64] = {0};
+    httpd_req_get_url_query_str(req, q, sizeof(q));
+    if (strlen(KVM_TOKEN) && httpd_query_key_value(q, "k", k, sizeof(k)) == ESP_OK && !strcmp(k, KVM_TOKEN))
+      wsAuthorize(fd);
+    Serial.println("ws: app connected");
     return ESP_OK;
   }
-
-  // Input only from the app in control: a rejected or replaced app may still send a few commands before its
-  // connection is closed, and they must not reach the computer (e.g. "T a" would switch the other user's mouse)
-  if (httpd_req_to_sockfd(req) != wsFd) return ESP_FAIL;
 
   httpd_ws_frame_t f = {};
   if (httpd_ws_recv_frame(req, &f, 0) != ESP_OK) return ESP_FAIL;   // get the length
@@ -612,30 +565,92 @@ static esp_err_t wsHandler(httpd_req_t *req) {
   if (!buf) return ESP_ERR_NO_MEM;
   f.payload = (uint8_t *)buf;
   esp_err_t res = httpd_ws_recv_frame(req, &f, f.len);
-  if (res == ESP_OK && f.type == HTTPD_WS_TYPE_TEXT) {
-    buf[f.len] = 0;
-    wsLastMsgMs = millis();
-    char *save = nullptr;
-    for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(nullptr, "\n", &save)) {
-      if (!*line) continue;
-      if (line[0] != 'p') wsLastInputMs = wsLastMsgMs;   // pings keep the connection, not the control lock
-      runInputCommand(req, line);
+  if (res != ESP_OK || f.type != HTTPD_WS_TYPE_TEXT) {
+    free(buf);
+    return res;
+  }
+  buf[f.len] = 0;
+  wsLastMsgMs = millis();
+  char *save = nullptr;
+  for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(nullptr, "\n", &save)) {
+    if (!*line) continue;
+    if (line[0] == 'a' && (line[1] == ' ' || !line[1])) {   // a <token>
+      if (!strlen(KVM_TOKEN) || (line[1] && !strcmp(line + 2, KVM_TOKEN))) {
+        wsAuthorize(fd);
+        continue;
+      }
+      Serial.println("ws: wrong token, closing");
+      httpd_sess_trigger_close(req->handle, fd);
+      break;
     }
+    if (!wsAuthorized(fd)) {
+      Serial.println("ws: input without the token, closing");
+      httpd_sess_trigger_close(req->handle, fd);
+      break;
+    }
+    if (fd != wsFd) {                                // input from another connection than last time
+      wsFd = fd;
+      pointerOutside = false;
+      relTarget = false;                             // the app sends "T r" if it is in trackpad mode
+      Serial.println("ws: app connected (first input)");
+    }
+    runInputCommand(req, line);
   }
   free(buf);
-  return res;
+  return ESP_OK;
 }
 
 // Called by the control server whenever a socket closes (we must close it ourselves).
 static void onSocketClose(httpd_handle_t hd, int fd) {
+  wsForget(fd);
   if (fd == wsFd) {
     wsFd = -1;
     releaseAllInput();
-    Serial.printf("ws: %s disconnected, released all keys and buttons\n", wsName);
-    wsName[0] = 0;
+    Serial.println("ws: app disconnected, released all keys and buttons");
   }
   close(fd);
 }
+// ---------- Open connections: how many, and "close them all" ----------
+// lwIP has 16 sockets for the whole board. Connections that phones and browser tabs leave open (or that belong to
+// a phone that left the network) fill them, and then new connections fail. /status shows the counts, and the
+// homeowner can close them all (the app, from anywhere through Firebase, or /connections/close).
+static int clientCount(httpd_handle_t hd) {
+  if (!hd) return 0;
+  int fds[8];
+  size_t n = sizeof(fds) / sizeof(fds[0]);
+  return httpd_get_client_list(hd, &n, fds) == ESP_OK ? (int)n : -1;
+}
+
+// Close every connection on both servers, except keepFd on port 80 (the request that asked for it, or -1).
+// The app in control loses control (and reconnects), the video viewer is dropped, held keys are released.
+static int closeAllConnections(int keepFd) {
+  streamGeneration++;                      // a running MJPEG stream exits at its next frame
+  releaseAllInput();
+  int closed = 0;
+  const httpd_handle_t servers[2] = {controlServer, streamServer};
+  for (httpd_handle_t hd : servers) {
+    if (!hd) continue;
+    int fds[8];
+    size_t n = sizeof(fds) / sizeof(fds[0]);
+    if (httpd_get_client_list(hd, &n, fds) != ESP_OK) continue;
+    for (size_t i = 0; i < n; i++) {
+      if (hd == controlServer && fds[i] == keepFd) continue;
+      if (httpd_sess_trigger_close(hd, fds[i]) == ESP_OK) closed++;
+    }
+  }
+  Serial.printf("connections: closed %d (apps, tabs and video viewers)\n", closed);
+  return closed;
+}
+static int kvmCloseAllConnections() { return closeAllConnections(-1); }   // declared in nas_power.h
+
+static esp_err_t closeConnectionsHandler(httpd_req_t *req) {
+  REQUIRE_KVM_TOKEN(req);
+  char msg[48];
+  snprintf(msg, sizeof(msg), "closed %d connections", closeAllConnections(httpd_req_to_sockfd(req)));
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  return httpd_resp_sendstr(req, msg);
+}
+
 static void releaseIfIdleWork(void *) {               // runs on the control server's task
   if (anyInputHeld() && millis() - wsLastMsgMs > INPUT_IDLE_RELEASE_MS) {
     releaseAllInput();
@@ -724,18 +739,18 @@ static esp_err_t calibrateHandler(httpd_req_t *req) {
 }
 
 static esp_err_t statusHandler(httpd_req_t *req) {
-  char json[600];
+  char json[700];
   snprintf(json, sizeof(json),
-           "{\"uptime_s\":%lu,\"rssi\":%d,\"streaming\":%s,\"fps\":%.1f,\"kb_per_frame\":%u,\"res\":\"%s\",\"q\":%d,\"mirror\":%d,\"flip\":%d,"
+           "{\"clients\":[%d,%d],\"uptime_s\":%lu,\"rssi\":%d,\"streaming\":%s,\"fps\":%.1f,\"kb_per_frame\":%u,\"res\":\"%s\",\"q\":%d,\"mirror\":%d,\"flip\":%d,"
            "\"calibrated\":%s,\"cal_stale\":%s,\"cal\":[%d,%d,%d,%d,%d,%d,%d,%d],\"free_psram\":%u,"
-           "\"api\":%d,\"ws_client\":%s,\"controller\":\"%s\",\"controller_idle_s\":%lu,\"token\":%s,\"nas\":\"%s\"}",
+           "\"api\":%d,\"ws_client\":%s,\"token\":%s,\"nas\":\"%s\"}",
+           clientCount(controlServer), clientCount(streamServer),
            millis() / 1000, WiFi.RSSI(), videoActive() ? "true" : "false",
            videoActive() ? streamFps : 0.0f, videoActive() ? (unsigned)streamAvgKB : 0u,
            currentRes, currentQuality, currentMirror, currentFlip,
            isCalibrated() ? "true" : "false", (calStored && !isCalibrated()) ? "true" : "false",
            calCorners[0], calCorners[1], calCorners[2], calCorners[3], calCorners[4], calCorners[5], calCorners[6], calCorners[7],
            (unsigned)ESP.getFreePsram(), KVM_API_VERSION, wsFd >= 0 ? "true" : "false",
-           wsFd >= 0 ? wsName : "", wsFd >= 0 ? (unsigned long)((millis() - wsLastInputMs) / 1000) : 0ul,
            strlen(KVM_TOKEN) ? "true" : "false", nasStateName(nasState));
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -828,6 +843,12 @@ static void startServers() {
   // With the default 7 + 7 client sockets, stale connections from phones fill the table and
   // accept() fails with error 23 (ENFILE). Small limits make LRU purge drop old ones first.
   cfg.max_open_sockets = 4;               // WebSocket + page + a few requests
+  // TCP keep-alive: a connection whose phone left the network (no FIN, no RST) is closed after ~25 s of silence,
+  // instead of holding one of the 16 sockets until LRU purge happens to pick it.
+  cfg.keep_alive_enable = true;
+  cfg.keep_alive_idle = 10;
+  cfg.keep_alive_interval = 5;
+  cfg.keep_alive_count = 3;
   cfg.close_fn = onSocketClose;             // release held keys/buttons when the app's WebSocket closes
   httpd_uri_t page    = { "/",        HTTP_GET, pageHandler,    nullptr };
   httpd_uri_t input   = { "/input",   HTTP_GET, inputHandler,   nullptr };
@@ -838,6 +859,7 @@ static void startServers() {
   httpd_uri_t takeover= { "/takeover",HTTP_GET, takeoverHandler,nullptr };
   httpd_uri_t video   = { "/video",   HTTP_GET, videoHandler,   nullptr };
   httpd_uri_t calib   = { "/calibrate", HTTP_GET, calibrateHandler, nullptr };
+  httpd_uri_t closeAll= { "/connections/close", HTTP_GET, closeConnectionsHandler, nullptr };
   httpd_uri_t ws = {};
   ws.uri = "/ws"; ws.method = HTTP_GET; ws.handler = wsHandler; ws.is_websocket = true;
   if (httpd_start(&controlServer, &cfg) == ESP_OK) {
@@ -850,6 +872,7 @@ static void startServers() {
     httpd_register_uri_handler(controlServer, &takeover);
     httpd_register_uri_handler(controlServer, &video);
     httpd_register_uri_handler(controlServer, &calib);
+    httpd_register_uri_handler(controlServer, &closeAll);
     httpd_register_uri_handler(controlServer, &ws);
     nasPowerRegister(controlServer);         // /nas/status, /nas/wake
   } else {
@@ -861,12 +884,18 @@ static void startServers() {
   scfg.ctrl_port = 32769;
   scfg.send_wait_timeout = STREAM_SEND_TIMEOUT_S;
   scfg.lru_purge_enable = true;
-  scfg.max_open_sockets = 3;              // one viewer pulling /frame, plus spare
+  scfg.max_open_sockets = 3;              // one viewer pulling /frame, plus spare (also the file cache)
+  scfg.max_uri_handlers = 2 + CACHE_URI_HANDLERS;
+  scfg.keep_alive_enable = true;          // same as port 80: drop viewers whose phone left the network
+  scfg.keep_alive_idle = 10;
+  scfg.keep_alive_interval = 5;
+  scfg.keep_alive_count = 3;
   httpd_uri_t stream = { "/stream", HTTP_GET, streamHandler, nullptr };
   httpd_uri_t frame  = { "/frame",  HTTP_GET, frameHandler,  nullptr };
   if (httpd_start(&streamServer, &scfg) == ESP_OK) {
     httpd_register_uri_handler(streamServer, &stream);
     httpd_register_uri_handler(streamServer, &frame);
+    cacheRegister(streamServer);             // /cache/* (nas_cache.h)
   } else {
     Serial.println("Failed to start the stream server (port 81)");
   }
@@ -908,6 +937,7 @@ void setup() {
     Serial.println("Stopping: the KVM is useless without the camera.");
     while (true) delay(1000);
   }
+  cacheSetup();                             // microSD: the file cache (off if there is no card)
   connectWiFi();
   if (MDNS.begin(KVM_HOSTNAME)) MDNS.addService("http", "tcp", 80);
   startServers();
@@ -925,8 +955,9 @@ void loop() {
   static uint32_t lastPrint = 0;
   if (millis() - lastPrint > 30000) {
     lastPrint = millis();
-    Serial.printf("KVM at http://%s/  rssi=%d dBm  streaming=%s\n",
-                  WiFi.localIP().toString().c_str(), WiFi.RSSI(), videoActive() ? "yes" : "no");
+    Serial.printf("KVM at http://%s/  rssi=%d dBm  streaming=%s  connections: port 80 %d/4, port 81 %d/3  heap %u\n",
+                  WiFi.localIP().toString().c_str(), WiFi.RSSI(), videoActive() ? "yes" : "no",
+                  clientCount(controlServer), clientCount(streamServer), (unsigned)ESP.getFreeHeap());
   }
   nasPowerLoop();                           // Firebase, NAS check, BOOT button, 'w' on Serial
   delay(5);

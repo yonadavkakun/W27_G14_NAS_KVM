@@ -4,6 +4,7 @@ The one sketch that runs on the board:
 - **NAS power:** Wake-on-LAN, an up/down check of the NAS, and commands and state through Firebase (`nas_power.h`).
 - **KVM:** a web page and a WebSocket API that show the NAS screen (the board's camera filming the monitor) and control
   it as a USB keyboard and mouse, including in the BIOS.
+- **Cache:** recently used files on the microSD card, served on port 81 while the NAS is off (`nas_cache.h`).
 
 Power: a USB charger on the COM (USB-UART) port. The native USB (OTG) port goes to the NAS (keyboard + mouse).
 
@@ -39,12 +40,12 @@ still wakes the NAS, but can't tell whether it came up (it checks Samba, port 44
 - **App input over WebSocket** (`/ws`): keys held and released separately (modifiers, auto-repeat, Ctrl+click), mouse
   buttons held (drag), vertical and horizontal wheel, in-order delivery. The absolute mouse has 5 buttons + wheel +
   horizontal wheel.
-- **One controller at a time:** someone who connects while another user is in control gets "busy" (with that user's
-  name) instead of taking over; the app offers **Disconnect** and **Take over**. Input from any other connection is
-  ignored. After 5 minutes without input from the user in control, anyone can connect.
+- **Several apps at once (for now):** there is no lock on who controls the computer yet; "one controller at a time"
+  is planned. When the app that sent input last disconnects, its held keys and
+  buttons are released.
 - **Access token (homeowner only):** with `#define KVM_TOKEN "..."` in `SECRETS.h`, everything that controls the
-  computer or shows its screen needs the token: `/ws?k=` and `auth=` on `/input`, `/key`, `/type`, `/capture`,
-  `/takeover`, `/video`, `/calibrate`, `:81/stream`, `:81/frame` (otherwise 401). `/status` and `/nas/*` stay open.
+  computer or shows its screen needs the token: on `/ws` the first message `a <token>` (ESP-IDF 5.5 never shows the firmware the handshake URL, so `?k=` counts only on older cores), and `auth=` on `/input`, `/key`, `/type`, `/capture`,
+  `/takeover`, `/connections/close`, `/video`, `/calibrate`, `:81/stream`, `:81/frame` (otherwise 401). `/status` and `/nas/*` stay open.
   The web page: `http://<board>/?auth=<token>` (it passes the token on). In the app, the homeowner enters the token
   once in Settings; it is saved in Firebase at `/admin/kvm_token` (homeowner-only), so their other devices load it.
   Family members have no KVM tab and can't read the token.
@@ -61,6 +62,7 @@ still wakes the NAS, but can't tell whether it came up (it checks Samba, port 44
 | `/status` | JSON status: FPS, resolution, quality, Wi-Fi signal, API version |
 | `/calibrate?c=x0,y0,...,x3,y3` / `?clear=1` | save the screen corners TL,TR,BR,BL in image coordinates (0..32767) / remove |
 | `/takeover` | disconnect the current video viewer (the page calls it on load) |
+| `/connections/close` | close every other connection on ports 80 and 81 (apps, tabs, video viewers). The homeowner's app sends the same through Firebase (`/nas/command` = `close_connections`), and can also send `restart` |
 | `/nas/status`, `POST /nas/wake` | NAS power state (JSON) / send Wake-on-LAN – see `nas_power.h` |
 | `ws://<address>/ws` | ordered input stream used by the Flutter app: key down/up (USB HID usages), mouse move / hold buttons / click / wheel, text, ping. Releases everything if the app disconnects or goes silent for 5 s with something held. Protocol in `nas_controller.ino`, "Input over WebSocket" |
 | `:81/frame` | one fresh JPEG frame (low-latency mode: the page pulls the next frame after showing this one) |
@@ -76,8 +78,8 @@ still wakes the NAS, but can't tell whether it came up (it checks Samba, port 44
 - Wake-on-LAN from the app: Power → **Turn the NAS on** → the NAS turns on, `/nas/command` disappears,
   `/nas/last_command/result` = `sent`.
 - NAS reachable: Samba (445) or SSH (22) answers → state **On**.
-- Control lock: phone A on the KVM screen, phone B opens KVM → B shows "A is using the KVM" and A keeps working;
-  B → Take over → B controls and A shows "B took over".
+- Input: phone on the KVM screen → the serial log shows `ws: app connected (first input)`, the dot is green, a tap
+  clicks on the computer.
 - Access token: without it `http://<board>/` shows no video and clicks fail; `http://<board>/?auth=<token>` works.
 
 The calibration math is tested without the board in `Unit Tests/kvm_homography/`.

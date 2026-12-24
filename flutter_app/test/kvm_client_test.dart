@@ -106,33 +106,38 @@ void main() {
     expect(sent, ['T r', 'T a']);
   });
 
-  group('one controller at a time', () {
-    test('busy: shows who is in control, sends nothing to their computer, no automatic retry', () async {
-      c.connection = KvmConnection.connected;
-      c.debugReceive('busy 12 Dana Cohen (android)');
-      await flush();
-      expect(c.connection, KvmConnection.busy);
-      expect(c.controllerName, 'Dana Cohen (android)');
-      expect(c.controllerIdleS, 12);
-      expect(sent, isEmpty, reason: '"release all" would release the other user\'s keys');
-    });
+  test('the trackpad under the picture switches to the relative mouse once, settings changes do not undo it', () async {
+    c.useTrackpadMouse();
+    c.useTrackpadMouse();
+    await c.settings.update((s) => s.trackpadSpeed = 2);
+    await flush();
+    expect(sent, ['T r']);
+    await c.settings.update((s) => s.trackpadMode = true); // already relative: nothing to send
+    await c.settings.update((s) => s.trackpadMode = false);
+    await flush();
+    expect(sent, ['T r', 'T a']);
+  });
 
-    test('taken: shows who took over', () async {
-      c.connection = KvmConnection.connected;
-      c.debugReceive('taken Alice (web)');
-      await flush();
-      expect(c.connection, KvmConnection.takenOver);
-      expect(c.takenBy, 'Alice (web)');
-      expect(sent, isEmpty);
-    });
+  test('the NAS screen uses the address the board reports, else the setting', () async {
+    await c.settings.update((s) => s.nasIp = '192.168.1.100');
+    expect(c.nasHost, '192.168.1.100');
+    c.reportedNasIp = '0.0.0.0'; // the board doesn't know it yet
+    expect(c.nasHost, '192.168.1.100');
+    c.reportedNasIp = '192.168.1.95';
+    expect(c.nasHost, '192.168.1.95');
+  });
 
-    test('disconnect releases everything on the computer first', () async {
-      c.connection = KvmConnection.connected;
-      c.disconnect();
-      await flush();
-      expect(sent, ['r']);
-      expect(c.connection, KvmConnection.disconnected);
-    });
+  test('the board address: the one in Firebase with the default name, a typed IP always wins', () async {
+    expect(c.host, 'nas-kvm.local'); // nothing reported yet
+    c.setReportedBoardIp('192.168.1.169');
+    expect(c.host, '192.168.1.169');
+    c.setReportedBoardIp('0.0.0.0'); // not a real address: back to the name
+    expect(c.host, 'nas-kvm.local');
+    c.setReportedBoardIp('192.168.1.169');
+    await c.settings.update((s) => s.kvmHost = '192.168.1.50'); // e.g. a mock board
+    expect(c.host, '192.168.1.50');
+    await c.settings.update((s) => s.kvmHost = '');
+    expect(c.host, '192.168.1.169');
   });
 
   group('video source', () {

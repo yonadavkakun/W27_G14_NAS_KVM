@@ -5,10 +5,9 @@ One app for the whole project. Each part is a tab, and new parts are added as ne
 | Tab | What it does | Needs |
 |---|---|---|
 | **Home** | NAS state + shortcuts to the other tabs | – |
-| **KVM** | Full remote control of the NAS computer: live picture, mouse, keyboard (also in the BIOS). **Homeowner only** (hidden from family accounts) | the KVM board (`ESP32/nas_controller`, firmware API 4); for the sharp picture also `NAS/screen_stream` on the NAS |
+| **KVM** | Full remote control of the NAS computer: live picture, mouse, keyboard (also in the BIOS). **Homeowner only** (hidden from family accounts) | the KVM board (`ESP32/nas_controller`, firmware API 6); for the sharp picture also `NAS/screen_stream` on the NAS |
 | **Power** | Turn the NAS on: through Firebase (from anywhere), through the controller (home network / Tailscale), or from the phone itself. **Turn it off safely** through the NAS agent (see below). Shows only the action that fits the state: no "on" while it is on, no "off" while it is off (both while the controller isn't reporting) | the controller (`ESP32/nas_controller`) + Firebase; the NAS agent for turning off |
-| **Files** | Browse, upload, download and open, new folder, delete. Each user has a folder on the NAS; the homeowner sees all of them | the NAS agent (`NAS/agent`, port 8095), on the NAS's network (see below) |
-| **NAS** | Shared-folder address, "is Samba up?" | NAS IP |
+| **Files** | Browse, upload, download and open, new folder, delete. Each user has a folder on the NAS; the homeowner sees all of them. While the NAS is off or can't be reached: the controller's copy (recent files open at once, others open once the NAS answers). The network button at the top: the Samba address for computers, and whether it is up | the NAS agent (`NAS/agent`, port 8095): first at the NAS's address the controller reports, then at the address in Settings (Tailscale), whichever answers a 2 s check first |
 | Settings (⚙ on Home) | Board / NAS addresses, "Files address" (optional), KVM access token, account, family members (homeowner) | – |
 
 Without Firebase configured the app runs in **local mode** (KVM + local Wake-on-LAN). With Firebase, everyone signs in;
@@ -16,11 +15,9 @@ the first account becomes the homeowner, later accounts wait for the homeowner's
 
 ## KVM controls
 
-**One person at a time.** If someone else is using the KVM, the screen says who and when they last did something,
-with **Try again** and **Take over** (asks first; the other person sees "X took over"). An app that was refused or
-replaced doesn't reconnect by itself. Control is given up by the **Disconnect** button (🔗 crossed out, top bar),
-by leaving the KVM tab, or when the app goes to the background (it reconnects when it comes back, if nobody else
-took over). After 5 minutes without input from the person in control, anyone can connect without taking over.
+**Several people at once (for now).** There is no lock yet: two phones on the KVM screen both control the computer.
+"One person at a time" is planned. Leaving the KVM tab closes the connection, and
+the board releases anything that phone held.
 
 **Picture: the NAS screen or the camera** (KVM settings → Video):
 - **Auto** (default): while Linux runs and `NAS/screen_stream` is installed, the picture is the NAS's own screen –
@@ -67,21 +64,23 @@ took over). After 5 minutes without input from the person in control, anyone can
   `GET /takeover` so a stale viewer lets go of the board's single video slot. "Continuous stream" off in the KVM
   settings, or the web version: `GET :81/frame` in a loop (the next frame only after the previous one arrived).
   From the NAS screen service: the same, on `http://<NAS IP>:8090/stream` / `/frame`.
-- **Control lock:** the WebSocket URL carries `name=<user> (<device>)`, and `force=1` for "Take over". The board
-  answers `busy IDLE_S NAME` or tells the replaced app `taken NAME` (see `ESP32/nas_controller/nas_controller.ino`).
+- **Token on the input connection:** the first message is `a <token>` (only with a token). ESP-IDF 5.5 answers the
+  WebSocket handshake by itself, so the board never sees `?k=` in the URL.
 - **Input:** one WebSocket `ws://<board>/ws`, so keys and clicks arrive in order (separate HTTP requests could
   arrive out of order). Protocol in `ESP32/nas_controller/nas_controller.ino` ("Input over WebSocket"). Key codes are USB HID usages.
   If the app disconnects, or goes silent for 5 s while something is held, the board releases every key and button.
 - **Settings:** `/status`, `/video`, `/calibrate` over HTTP (same as the board's own web page).
 - Optional access token: `#define KVM_TOKEN "..."` in `SECRETS.h`, and the same value in the app's settings. The app
-  sends it as `auth=` on HTTP and `k=` on the WebSocket. When the homeowner saves it in Settings it is also stored in
+  sends it as `auth=` on HTTP and as the first message on the WebSocket. When the homeowner saves it in Settings it is also stored in
   Firebase at `/admin/kvm_token` (homeowner-only), and the homeowner's other phones pick it up from there.
 
 ## Files and safe shutdown (the NAS agent)
 - **Files:** the app talks to the NAS agent (`NAS/agent/README.md`) at `http://<NAS>:8095/api/...`, with the user's
-  Firebase ID token. The address is, in this order: "Files address" in Settings, the NAS IP the controller reports in
-  `/nas/status`, the NAS IP in Settings. Downloads go to the app's `Download` folder and open with the default app.
-- **Outside the NAS's network:** planned through Tailscale: with Tailscale on the phone, set "Files address" to
+  Firebase ID token. The app asks all of these at once and uses the best one that answers within
+  2 s: the NAS IP the controller reports in `/nas/status`, the "Files address" in Settings, the NAS IP in Settings. Downloads go to the app's `Download` folder and open with the default app.
+- **While the NAS is off:** the tab shows the controller's copy (`GET http://<board>:81/cache/...`), read only. Files
+  marked ⚡ open from the controller; for any other file the app offers to turn the NAS on, and opens it when it is up.
+- **Outside the NAS's network:** through Tailscale. With Tailscale on the phone, set "Files address" to
   `http://<NAS Tailscale address>:8095`.
 - **Safe shutdown (Power tab):** the app asks the agent what keeps the NAS busy (transfers, Samba, SSH, someone at
   the NAS screen) every 3 s. Free: "Turn the NAS off". Busy: family can't, the homeowner gets "Turn the NAS off
@@ -99,7 +98,7 @@ flutter run -d chrome               # or an Android phone (needs Android Studio 
 ```
 
 With the mock board: Settings → KVM address `localhost`, control port `8080`, video port `8081`; NAS IP address
-`localhost` for the fake NAS screen (port 8090). Two browser tabs = two users, to try the control lock.
+`localhost` for the fake NAS screen (port 8090). Two browser tabs = two users, to try several apps at once.
 To skip the Firebase sign-in while developing: `flutter run -d chrome --dart-define=LOCAL_ONLY=true`.
 With the real board: its IP (reserve a fixed IP in the router), ports 80 / 81.
 
@@ -165,11 +164,12 @@ lib/main.dart, app.dart                 start-up, sign-in gate, the tab shell
 lib/core/app_settings.dart              addresses and preferences stored on the phone
 lib/core/firebase_service.dart          sign-in, roles, NAS status / commands / log, users, KVM token
 lib/core/files_api.dart                 the NAS agent's API (files, activity, shutdown)
+lib/core/cache_api.dart                 the controller's file cache (used while the NAS is off)
 lib/core/net/                           Wake-on-LAN packet, UDP / TCP (stubbed on the web)
 lib/features/kvm/                       KVM: client (protocol), video + gestures, keyboard panel, settings sheet
 lib/features/files/                     the Files tab (browse, upload, download + open)
 lib/features/power/                     turn on (Firebase / controller / phone) and the safe-shutdown card
-lib/features/nas/, home/, auth/, settings/
+lib/features/home/, auth/, settings/
 tool/mock_board.dart                    fake KVM board for development
 firebase/database.rules.json            Realtime Database security rules
 ```

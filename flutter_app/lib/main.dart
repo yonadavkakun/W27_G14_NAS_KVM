@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'app.dart';
@@ -14,12 +13,6 @@ Future<void> main() async {
   final settings = await AppSettings.load();
   final firebase = FirebaseService();
   if (!localOnly) await firebase.init(); // the app still runs if Firebase isn't configured yet
-  final kvm = KvmClient(settings)
-    // Shown to the others when someone tries to use the KVM at the same time
-    ..userName = () {
-      final name = firebase.userName.trim();
-      final device = kIsWeb ? 'web' : defaultTargetPlatform.name;
-      return '${name.isEmpty ? 'someone' : name} ($device)';
-    };
+  final kvm = KvmClient(settings);
   runApp(HomeNasApp(settings: settings, firebase: firebase, kvm: kvm));
 }

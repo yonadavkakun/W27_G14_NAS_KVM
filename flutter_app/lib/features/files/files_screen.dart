@@ -4,16 +4,29 @@ import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/app_settings.dart';
+import '../../core/cache_api.dart';
 import '../../core/files_api.dart';
 import '../../core/firebase_service.dart';
+import '../kvm/kvm_client.dart';
 import 'file_save.dart';
+import 'network_drive_sheet.dart';
 
 /// The user's files on the NAS, through the NAS agent: browse folders, download (and open), upload, new folder,
 /// delete. A family member sees their own folder; the homeowner sees one folder per user.
+///
+/// The agent is looked for at the NAS's address on the home network first, then at the address in the settings
+/// (Tailscale), with a short check ([firstReachableAgent]) instead of a long request that times out.
+///
+/// While the NAS is off (or can't be reached), the same screen shows the copy on the controller's microSD card
+/// (CacheApi): the whole folder tree, read-only. Recently used files open right away; any other file offers to
+/// turn the NAS on (only if it is off), and opens as soon as the agent answers.
 class FilesScreen extends StatefulWidget {
-  const FilesScreen({super.key, required this.firebase, required this.settings});
+  const FilesScreen({super.key, required this.firebase, required this.settings, this.kvm});
   final FirebaseService firebase;
   final AppSettings settings;
+
+  /// For the board's address (null = the KVM address setting).
+  final KvmClient? kvm;
 
   @override
   State<FilesScreen> createState() => _FilesScreenState();
@@ -33,16 +46,63 @@ class _FilesScreenState extends State<FilesScreen> {
   double? _progress;
 
   FilesApi? _api;
-  String _apiUrl = '';
 
-  FilesApi get api {
-    final url = widget.settings.filesBaseUrl(_reportedIp);
-    if (_api == null || url != _apiUrl) {
+  /// The agent addresses tried last (for messages).
+  List<String> _tried = const [];
+
+  /// Not null while showing the controller's copy instead of the NAS.
+  CacheTree? _cache;
+  CacheApi? _cacheApi;
+  String _cacheUrl = '';
+
+  /// A file (path as the user sees it) to open as soon as the agent answers (it wasn't in the cache).
+  String? _pendingOpen;
+
+  /// While showing the controller's copy and the NAS is expected (turning on, on, or a file waits for it): ask the
+  /// agent every few seconds, and reload as soon as it answers. The controller says "on" when SSH answers, which is
+  /// before the agent is up, so its state alone isn't enough.
+  Timer? _waitTimer;
+  DateTime _waitUntil = DateTime(2000);
+  bool _probing = false;
+
+  /// The board serves the cache on its video port, at the same address the KVM uses (it follows the IP the
+  /// board reports in Firebase when the setting is the default `.local` name).
+  CacheApi get cacheApi {
+    final kvm = widget.kvm;
+    final url = kvm == null ? widget.settings.cacheBaseUrl : 'http://${kvm.host}:${widget.settings.kvmVideoPort}';
+    final key = '$url ${widget.settings.cacheToken}';
+    if (_cacheApi == null || key != _cacheUrl) {
+      _cacheApi?.close();
+      _cacheApi = CacheApi(url, readToken: widget.settings.cacheToken);
+      _cacheUrl = key;
+    }
+    return _cacheApi!;
+  }
+
+  bool get _fromCache => _cache != null;
+
+  /// The board path of a path as this user sees it (null = a family member whose folder the board doesn't know).
+  String? _boardPath(String viewPath) {
+    if (widget.firebase.isHomeowner) return viewPath;
+    final folder = _cache?.folderOf(widget.firebase.user?.uid);
+    if (folder == null) return null;
+    return viewPath.isEmpty ? folder : '$folder/$viewPath';
+  }
+
+  /// The agent found by the last successful load (actions are only offered then).
+  FilesApi get api => _api ?? (throw const FilesApiException(503, 'The NAS is not reachable'));
+
+  /// Finds the agent: the first address that answers its health check within 2 s. Null = none answered.
+  Future<FilesApi?> _connect() async {
+    final candidates = widget.settings.filesCandidates(_reportedIp);
+    _tried = candidates;
+    final url = await firstReachableAgent(candidates);
+    if (url == null) return null;
+    if (_api?.baseUrl != url) {
       _api?.close();
       _api = FilesApi(url, widget.firebase.idToken);
-      _apiUrl = url;
     }
-    return _api!;
+    return _api;
   }
 
   bool get _atUsersTop => widget.firebase.isHomeowner && _path.isEmpty;
@@ -55,9 +115,14 @@ class _FilesScreenState extends State<FilesScreen> {
       _statusSub = widget.firebase.nasStatus().listen((s) {
         final ipChanged = s.ip != _reportedIp;
         final cameUp = s.state == NasState.ready && _nasState != NasState.ready;
+        final wentDown = _nasOff(s.state) && !_nasOff(_nasState);
         _reportedIp = s.ip;
         if (mounted) setState(() => _nasState = s.state);
-        if (ipChanged || cameUp) _load();
+        if (ipChanged || cameUp || wentDown) {
+          _load();
+        } else if (_fromCache && (s.state == NasState.ready || s.state == NasState.waking)) {
+          _waitForNas();
+        }
       });
     }
     _load();
@@ -67,11 +132,16 @@ class _FilesScreenState extends State<FilesScreen> {
   void dispose() {
     widget.settings.removeListener(_load);
     _statusSub?.cancel();
+    _waitTimer?.cancel();
     _api?.close();
+    _cacheApi?.close();
     super.dispose();
   }
 
-  Future<void> _load() async {
+  static bool _nasOff(NasState s) => s == NasState.off || s == NasState.noResponse || s == NasState.waking;
+
+  /// [agentUp]: the agent just answered, so try it even if the controller still says "turning on".
+  Future<void> _load({bool agentUp = false}) async {
     if (!widget.firebase.configured || !canSaveFiles) return;
     final path = _path;
     setState(() {
@@ -79,15 +149,40 @@ class _FilesScreenState extends State<FilesScreen> {
       _error = null;
     });
     try {
+      // The NAS is known to be off: go straight to the controller's copy (the NAS would only time out)
+      if (!agentUp && _nasOff(_nasState)) throw const FilesApiException(503, 'The NAS is off');
+      final api = await _connect();
+      if (api == null) throw FilesApiException(503, 'The NAS did not answer (${_tried.join(' / ')})');
       final entries = await api.list(path);
       if (!mounted || path != _path) return;
-      setState(() => _entries = entries);
+      _stopWaiting();
+      setState(() {
+        _entries = entries;
+        _cache = null;
+      });
+      _openPending();
     } catch (e) {
       if (!mounted || path != _path) return;
-      setState(() {
-        _error = e;
-        _entries = null;
-      });
+      // The NAS can't be reached: show the controller's copy if it has one
+      try {
+        final tree = await cacheApi.load();
+        if (!mounted || path != _path) return;
+        _cache = tree;
+        final dir = _boardPath(path);
+        setState(() {
+          _entries = dir != null && tree.hasFolder(dir) ? tree.list(dir) : const [];
+          _error = null;
+        });
+        _waitForNas();
+      } catch (_) {
+        if (!mounted || path != _path) return;
+        setState(() {
+          _error = e;
+          _entries = null;
+          _cache = null;
+        });
+        _waitForNas();
+      }
     } finally {
       if (mounted && path == _path) setState(() => _loading = false);
     }
@@ -108,27 +203,105 @@ class _FilesScreenState extends State<FilesScreen> {
 
   String _describe(Object e) {
     if (e is FilesApiException) return e.message;
-    if (e is TimeoutException) return 'The NAS did not answer (${api.baseUrl})';
-    return 'Can\'t reach the NAS at ${api.baseUrl}';
+    final where = _api?.baseUrl ?? _tried.join(' / ');
+    if (e is TimeoutException) return 'The NAS did not answer ($where)';
+    return 'Can\'t reach the NAS at $where';
+  }
+
+  // ---------- waiting for the NAS ----------
+  void _waitForNas() {
+    final expected = _nasState == NasState.ready || _nasState == NasState.waking;
+    if (!mounted || (_pendingOpen == null && !expected)) return;
+    _waitUntil = DateTime.now().add(const Duration(minutes: 3));
+    _waitTimer ??= Timer.periodic(const Duration(seconds: 3), (_) => _probe());
+  }
+
+  void _stopWaiting() {
+    _waitTimer?.cancel();
+    _waitTimer = null;
+  }
+
+  Future<void> _probe() async {
+    if (_probing || _loading) return;
+    if (DateTime.now().isAfter(_waitUntil)) {
+      _stopWaiting();
+      final p = _pendingOpen;
+      _pendingOpen = null;
+      if (p != null) _snack('The NAS did not answer, so ${p.split('/').last} was not opened. Try again later.');
+      return;
+    }
+    _probing = true;
+    try {
+      final url = await firstReachableAgent(widget.settings.filesCandidates(_reportedIp));
+      if (url != null && mounted) {
+        _stopWaiting();
+        _load(agentUp: true);
+      }
+    } finally {
+      _probing = false;
+    }
   }
 
   // ---------- actions ----------
-  Future<void> _download(NasEntry e) async {
+  /// The agent answers and a file was waiting for it: open it (from whatever folder is shown now).
+  void _openPending() {
+    final p = _pendingOpen;
+    if (p == null) return;
+    _pendingOpen = null;
+    _downloadPath(p, p.split('/').last);
+  }
+
+  /// A file that isn't on the controller. If the NAS is off: offer to turn it on. If it is on (or turning on), there
+  /// is nothing to wake – the phone just can't reach it yet. Either way the file opens as soon as the agent answers.
+  Future<void> _notOnController(String path, String name) async {
+    if (_nasState == NasState.ready || _nasState == NasState.waking) {
+      _pendingOpen = path;
+      _snack(
+        _nasState == NasState.waking
+            ? 'The NAS is turning on – $name opens when it is up'
+            : 'The NAS is on but not reachable from this phone yet – $name opens when it answers',
+      );
+      _waitForNas();
+      return;
+    }
+    final ok = await _confirm(
+      'Turn the NAS on?',
+      '$name is not on the controller (only recently used files are). Turn the NAS on to open it? '
+          'It takes about a minute; the file opens when the NAS is up.',
+    );
+    if (ok != true) return;
+    try {
+      await widget.firebase.wakeNas();
+      _pendingOpen = path;
+      _snack('Turning the NAS on…');
+      _waitForNas();
+    } catch (err) {
+      _snack('Could not turn the NAS on: $err');
+    }
+  }
+
+  Future<void> _download(NasEntry e) => _downloadPath(joinPath(_path, e.name), e.name);
+
+  Future<void> _downloadPath(String path, String name) async {
     if (_transfer != null) return _snack('Wait for the current transfer to finish');
-    final path = joinPath(_path, e.name);
+    String? boardPath;
+    if (_fromCache) {
+      boardPath = _boardPath(path);
+      if (boardPath == null || !_cache!.isCached(boardPath)) return _notOnController(path, name);
+    }
     setState(() {
-      _transfer = 'Downloading ${e.name}';
+      _transfer = '${_fromCache ? 'Opening from the controller' : 'Downloading'} $name';
       _progress = 0;
     });
     try {
-      final r = await api.download(path);
-      final local = await saveDownload(r, e.name, (got, total) {
+      final r = boardPath != null ? await cacheApi.download(boardPath) : await api.download(path);
+      final local = await saveDownload(r, name, (got, total) {
         if (mounted) setState(() => _progress = total == null || total == 0 ? null : got / total);
       });
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Saved ${e.name}'),
+          content: Text('Saved $name'),
           action: SnackBarAction(
             label: 'Open',
             onPressed: () async {
@@ -258,6 +431,11 @@ class _FilesScreenState extends State<FilesScreen> {
               : null,
           title: Text(_path.isEmpty ? 'Files' : _path.split('/').last),
           actions: [
+            IconButton(
+              tooltip: 'Connect from a computer (Samba)',
+              icon: const Icon(Icons.lan_outlined),
+              onPressed: () => showNetworkDriveSheet(context, widget.settings, _reportedIp),
+            ),
             IconButton(tooltip: 'Refresh', onPressed: _loading ? null : _load, icon: const Icon(Icons.refresh)),
           ],
           bottom: _transfer == null
@@ -280,7 +458,7 @@ class _FilesScreenState extends State<FilesScreen> {
                   ),
                 ),
         ),
-        floatingActionButton: _entries == null || _atUsersTop
+        floatingActionButton: _entries == null || _atUsersTop || _fromCache
             ? null
             : FloatingActionButton(
                 tooltip: 'Upload or new folder',
@@ -351,9 +529,17 @@ class _FilesScreenState extends State<FilesScreen> {
         action: OutlinedButton.icon(onPressed: _load, icon: const Icon(Icons.refresh), label: const Text('Try again')),
       );
     }
+    if (_fromCache && _boardPath('') == null) {
+      return _message(
+        Icons.power_off,
+        'The NAS is off',
+        'The controller doesn\'t have your folder yet: open Files once while the NAS is on. '
+            'Or turn the NAS on in the Power tab.',
+      );
+    }
     final entries = _entries;
     if (entries == null) return const Center(child: CircularProgressIndicator());
-    if (entries.isEmpty) {
+    if (entries.isEmpty && !_fromCache) {
       return _message(
         Icons.folder_open,
         'Empty folder',
@@ -363,6 +549,12 @@ class _FilesScreenState extends State<FilesScreen> {
     return ListView(
       padding: const EdgeInsets.only(bottom: 88),
       children: [
+        if (_fromCache) _cacheBanner(),
+        if (_fromCache && entries.isEmpty)
+          const Padding(
+            padding: EdgeInsets.all(24),
+            child: Text('Empty folder', textAlign: TextAlign.center),
+          ),
         if (_atUsersTop)
           const Padding(
             padding: EdgeInsets.fromLTRB(16, 12, 16, 4),
@@ -374,8 +566,10 @@ class _FilesScreenState extends State<FilesScreen> {
             title: Text(e.name),
             subtitle: Text(e.isDir ? _date(e.modified) : '${formatSize(e.size)} · ${_date(e.modified)}'),
             onTap: () => e.isDir ? _open(joinPath(_path, e.name)) : _download(e),
-            trailing: _atUsersTop
+            trailing: _atUsersTop || (_fromCache && e.isDir)
                 ? const Icon(Icons.chevron_right)
+                : _fromCache
+                ? _cachedIcon(e)
                 : PopupMenuButton<String>(
                     onSelected: (v) => v == 'delete' ? _delete(e) : _download(e),
                     itemBuilder: (context) => [
@@ -385,6 +579,49 @@ class _FilesScreenState extends State<FilesScreen> {
                   ),
           ),
       ],
+    );
+  }
+
+  bool _isCached(NasEntry e) {
+    final p = _boardPath(joinPath(_path, e.name));
+    return p != null && (_cache?.isCached(p) ?? false);
+  }
+
+  Widget _cachedIcon(NasEntry e) => _isCached(e)
+      ? Tooltip(
+          message: 'On the controller: opens right away',
+          child: Icon(Icons.offline_bolt, color: Theme.of(context).colorScheme.primary),
+        )
+      : Tooltip(
+          message: _nasState == NasState.ready || _nasState == NasState.waking
+              ? 'Only on the NAS: opens when the NAS can be reached'
+              : 'Only on the NAS: opening it turns the NAS on',
+          child: Icon(Icons.power_settings_new, color: Theme.of(context).colorScheme.outline),
+        );
+
+  /// What the controller says about the NAS – not just "off": the copy is also shown when the NAS is on but this
+  /// phone can't reach it (another network without Tailscale, a wrong address).
+  Widget _cacheBanner() {
+    final g = _cache?.generated;
+    final copy = 'This is the copy on the controller${g == null ? '' : ' (as of ${_date(g)})'}, read-only.';
+    final (IconData icon, String title, String body) = switch (_nasState) {
+      NasState.waking => (Icons.hourglass_top, 'The NAS is turning on', '$copy The files appear as soon as it is up.'),
+      NasState.ready => (
+        Icons.wifi_off,
+        'The NAS is on, but this phone can\'t reach it',
+        '$copy Away from home, turn Tailscale on. Tried: ${_tried.isEmpty ? '-' : _tried.join(', ')}. '
+            'Files marked ⚡ open right away; the others open when the NAS answers.',
+      ),
+      NasState.off || NasState.noResponse => (
+        Icons.power_off,
+        'The NAS is off',
+        '$copy Files marked ⚡ open right away; the others turn the NAS on.',
+      ),
+      _ => (Icons.help_outline, 'The NAS can\'t be reached', '$copy Files marked ⚡ open right away.'),
+    };
+    return Card(
+      margin: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+      child: ListTile(leading: Icon(icon), title: Text(title), subtitle: Text(body)),
     );
   }
 

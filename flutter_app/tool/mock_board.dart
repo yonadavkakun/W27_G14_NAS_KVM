@@ -5,7 +5,7 @@
 // In the app's Settings: address = this computer's IP (or localhost), control port 8080, video port 8081;
 // NAS IP address = the same, to see the NAS screen (KVM settings -> Video = Auto / NAS screen).
 // It serves /status, /video, /calibrate, /takeover, /frame and /stream (a drawn "screen" with the mouse pointer on
-// it) and /ws (one controller at a time, like the firmware: busy / taken), and prints every input command it
+// it) and /ws (several apps at once, like the firmware for now), and prints every input command it
 // receives – so you can see exactly what the app would send to the board.
 // The fake NAS screen (/status, /frame, /stream on :8090) is the same drawing in a different color.
 import 'dart:convert';
@@ -25,11 +25,8 @@ final keysDown = <int>{};
 var frames = 0;
 var fps = 0.0;
 var windowStart = DateTime.now();
-WebSocket? client;
-var clientName = '';
-var lastInput = DateTime.now();
+WebSocket? client; // the app that sent input last
 var streamGeneration = 0;
-const lockIdleS = 300; // like CONTROL_LOCK_IDLE_S in the firmware
 
 Future<void> main(List<String> args) async {
   final controlPort = args.isNotEmpty ? int.parse(args[0]) : 8080;
@@ -55,39 +52,23 @@ Future<void> _control(HttpRequest req) async {
   _cors(r);
   switch (req.uri.path) {
     case '/ws':
-      final name = q['name'] ?? 'someone';
       final ws = await WebSocketTransformer.upgrade(req);
-      final old = client;
-      final idle = DateTime.now().difference(lastInput).inSeconds;
-      if (old != null && q['force'] != '1' && idle < lockIdleS) {
-        ws.add('busy $idle $clientName');
-        await ws.close();
-        stdout.writeln('ws: $name tried to connect, but $clientName is in control (idle $idle s)');
-        return;
-      }
-      if (old != null) {
-        old.add('taken $name');
-        stdout.writeln('ws: $name took over from $clientName');
-        await old.close();
-      }
-      client = ws;
-      clientName = name;
-      lastInput = DateTime.now();
-      stdout.writeln('ws: $name connected');
+      stdout.writeln('ws: app connected');
       ws.listen(
         (msg) {
-          if (client != ws) return; // input only from the app in control
           for (final line in (msg as String).split('\n')) {
-            if (line.isNotEmpty && line[0] != 'p') lastInput = DateTime.now();
+            if (line.startsWith('a ') || line == 'a') continue; // the token (not checked here)
+            client = ws;
             _command(ws, line);
           }
         },
         onDone: () {
+          stdout.writeln('ws: app disconnected');
           if (client == ws) {
             client = null;
             keysDown.clear();
             buttons = 0;
-            stdout.writeln('ws: app disconnected – released all');
+            stdout.writeln('  released all');
           }
         },
       );
@@ -109,10 +90,8 @@ Future<void> _control(HttpRequest req) async {
           'cal_stale': false,
           'cal': corners ?? List.filled(8, 0),
           'free_psram': 4000000,
-          'api': 4,
+          'api': 5,
           'ws_client': client != null,
-          'controller': client == null ? '' : clientName,
-          'controller_idle_s': client == null ? 0 : DateTime.now().difference(lastInput).inSeconds,
           'token': false,
         }),
       );
@@ -123,7 +102,7 @@ Future<void> _control(HttpRequest req) async {
       r.write(
         jsonEncode({
           'state': nasState,
-          'nas_ip': '10.0.0.5',
+          'nas_ip': req.requestedUri.host, // the fake NAS screen runs here too (port 8090)
           'since_wake_s': since,
           'last_boot_s': nasState == 'on' && wakeAt != null ? 8 : 0,
           'firebase': 'off',

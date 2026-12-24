@@ -5,6 +5,11 @@
 // Report (7 bytes): buttons (5 bits + 3 padding), X (16 bit), Y (16 bit), wheel (-127..127), horizontal pan (-127..127).
 // The mouse keeps its current position and buttons, so buttons can be held (drag) and the wheel used at the
 // current position.
+//
+// Its top-level usage is Pointer, not Mouse. Linux makes ONE input device per top-level usage of a USB device, so
+// with Mouse it shared one with the relative mouse (USBHIDRelativeMouse, trackpad mode) - and Linux drops usages
+// that are already mapped, so this mouse's buttons and wheel were silently ignored: the pointer moved but taps
+// never clicked (seen on Ubuntu; Windows keeps the two apart). Windows also takes Pointer as a mouse.
 #pragma once
 #include "USBHID.h"
 
@@ -22,7 +27,7 @@ extern USBHID HID;   // defined in nas_controller.ino
 
 static const uint8_t absMouseDescriptor[] = {
   0x05, 0x01,        // Usage Page (Generic Desktop)
-  0x09, 0x02,        // Usage (Mouse)
+  0x09, 0x01,        // Usage (Pointer) - not Mouse, see above
   0xA1, 0x01,        // Collection (Application)
   0x85, ABS_MOUSE_REPORT_ID,
   0x09, 0x01,        //   Usage (Pointer)

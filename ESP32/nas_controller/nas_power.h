@@ -6,7 +6,12 @@
 // Firebase Realtime Database (if FIREBASE_API_KEY in SECRETS.h is filled in; the board signs in as a user whose
 // role in /users/<uid>/role is "device"):
 //   /nas/command       the app writes {"action":"wake",...}. The board wakes the NAS and deletes it.
+//                      Homeowner only (database rules): "close_connections" closes every connection to the KVM
+//                      (apps, tabs, video viewers) and "restart" restarts the board. They come through Firebase on
+//                      purpose: that connection is already open, so they work even when the board accepts no new
+//                      connections on the local network.
 //   /nas/last_command  {"action":"wake","result":"sent|already_on|error","at":<server time>}
+//                      (close_connections: "closed <n>", restart: "restarting")
 //   /nas/status        {"state","nas_ip","since_wake_s","last_boot_s","brain_ip","rssi","updated":<server time>}
 //                      written on every change and every 60 s (an old "updated" = the board is offline)
 // The BOOT button and 'w' in the Serial Monitor (COM port) also send the packet.
@@ -71,6 +76,12 @@ static WiFiClientSecure  fbSsl, fbSslStream;
 static AsyncClientClass  fbClient(fbSsl), fbStream(fbSslStream);
 static RealtimeDatabase  fbDb;
 static volatile bool     fbWakeRequested = false;
+static volatile bool     fbCloseRequested = false;     // "close_connections" from the homeowner's app
+static volatile bool     fbRestartRequested = false;   // "restart" from the homeowner's app
+static String            fbCommandAt;                  // "at" of the last command (server time, ms)
+static unsigned long     restartAtMs = 0;              // restart the board at this millis() (0 = no)
+
+static int kvmCloseAllConnections();                   // in nas_controller.ino: closes every KVM connection
 static volatile bool     fbStatusDirty   = true;
 static unsigned long     fbLastStatus    = 0;
 static bool              fbReadyLogged   = false;
@@ -166,6 +177,22 @@ static void checkNas() {
 }
 
 // ---------- Firebase ----------
+// The value of "key" in a flat JSON object: a string without quotes, or a number. "" if missing.
+static String jsonField(const String &json, const char *key) {
+  const String k = String("\"") + key + "\":";
+  int i = json.indexOf(k);
+  if (i < 0) return "";
+  i += k.length();
+  while (i < (int)json.length() && json[i] == ' ') i++;
+  if (i < (int)json.length() && json[i] == '"') {
+    const int end = json.indexOf('"', i + 1);
+    return end < 0 ? "" : json.substring(i + 1, end);
+  }
+  int end = i;
+  while (end < (int)json.length() && (isDigit(json[end]) || json[end] == '-' || json[end] == '.')) end++;
+  return json.substring(i, end);
+}
+
 static void firebaseResult(AsyncResult &aResult) {
   if (!aResult.isResult()) return;
   if (aResult.isError())
@@ -177,7 +204,13 @@ static void firebaseResult(AsyncResult &aResult) {
       // /nas/command changed; the first event after (re)connecting carries the current value
       const String data = rtdb.to<String>();
       Serial.printf("[firebase] command: %s %s\n", rtdb.event().c_str(), data.c_str());
-      if ((rtdb.event() == "put" || rtdb.event() == "patch") && data.indexOf("wake") >= 0) fbWakeRequested = true;
+      if (rtdb.event() == "put" || rtdb.event() == "patch") {
+        const String action = jsonField(data, "action");
+        fbCommandAt = jsonField(data, "at");
+        if (action == "close_connections") fbCloseRequested = true;
+        else if (action == "restart") fbRestartRequested = true;
+        else if (action == "wake" || (action.isEmpty() && data.indexOf("wake") >= 0)) fbWakeRequested = true;
+      }
     }
   }
 }
@@ -203,6 +236,38 @@ static void fbHandleWake() {
   const String json = String("{\"action\":\"wake\",\"result\":\"") + result + "\",\"at\":" + fbServerTime() + "}";
   fbDb.set<object_t>(fbClient, "/nas/last_command", object_t(json), firebaseResult, "lastCommand");
   fbStatusDirty = true;
+}
+
+static void fbWriteLastCommand(const char *action, const String &result) {
+  fbDb.remove(fbClient, "/nas/command", firebaseResult, "clearCommand");   // so it doesn't run again on reconnect
+  const String json = String("{\"action\":\"") + action + "\",\"result\":\"" + result + "\",\"at\":" +
+                      fbServerTime() + "}";
+  fbDb.set<object_t>(fbClient, "/nas/last_command", object_t(json), firebaseResult, "lastCommand");
+}
+
+static void fbHandleCloseConnections() {
+  fbCloseRequested = false;
+  const int closed = kvmCloseAllConnections();
+  fbWriteLastCommand("close_connections", String("closed ") + closed);
+}
+
+// Restart in 3 s, so the Firebase writes above go out first. The command's "at" is kept in flash: if deleting the
+// command failed, the board would see it again after the restart and must not restart in a loop.
+static void fbHandleRestart() {
+  fbRestartRequested = false;
+  Preferences p;
+  p.begin("nas", false);
+  const bool again = fbCommandAt.length() && p.getString("restart_at", "") == fbCommandAt;
+  p.putString("restart_at", fbCommandAt);
+  p.end();
+  if (again) {
+    Serial.println("[firebase] restart: this command was already done before the last restart, ignoring it");
+    fbDb.remove(fbClient, "/nas/command", firebaseResult, "clearCommand");
+    return;
+  }
+  Serial.println("[firebase] restart requested by the homeowner: restarting in 3 s");
+  fbWriteLastCommand("restart", "restarting");
+  restartAtMs = millis() + 3000;
 }
 
 static void startFirebase() {
@@ -275,8 +340,15 @@ static void nasPowerLoop() {
     if (fbApp.ready()) {
       if (!fbReadyLogged) { fbReadyLogged = true; Serial.println("[firebase] signed in"); }
       if (fbWakeRequested) fbHandleWake();
+      if (fbCloseRequested) fbHandleCloseConnections();
+      if (fbRestartRequested) fbHandleRestart();
       if (fbStatusDirty || millis() - fbLastStatus > NAS_HEARTBEAT_MS) fbWriteStatus();
     }
+  }
+  if (restartAtMs && (long)(millis() - restartAtMs) >= 0) {
+    Serial.println("Restarting (command from the app)");
+    Serial.flush();
+    ESP.restart();
   }
   digitalWrite(STATUS_LED_PIN, WiFi.status() == WL_CONNECTED ? HIGH : LOW);
   if (millis() - lastNasCheck > NAS_CHECK_MS && WiFi.status() == WL_CONNECTED) checkNas();
